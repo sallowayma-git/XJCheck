@@ -277,7 +277,7 @@ def analyze_input_root(
             )
             supplemental_table_mappings = []
             from dwg_audit.audit.recognition_coordinator import SharedRecognitionContext
-            shared_context = SharedRecognitionContext.create(audit_texts, wire_break_evidence)
+            shared_context = SharedRecognitionContext.create(audit_texts, wire_break_evidence, lines=audit_lines)
             route_extractors = (
                 ("WireDiagramExtractor", extract_wire_pairs),
                 ("ComponentDiagramExtractor", extract_component_pairs),
@@ -478,12 +478,14 @@ def analyze_input_root(
                 pairs, superworks_supersession, audit_lines, line_groups, audit_texts,
             )
             # Every SW and legacy pair now exists: retire legacy pass/review pairs a same-sheet SW pass repeats.
+            from dwg_audit.audit.terminal_identity import reconcile_backplate_identities
+            pairs = reconcile_backplate_identities(pairs, shared_context)
             from dwg_audit.audit.superworks_extractor import supersede_legacy_duplicates_of_sw
             pairs, superworks_supersession = supersede_legacy_duplicates_of_sw(pairs, superworks_supersession)
             # P2-BACKPLATE: evidence for backplate virtual-table pairs that a same-project SW pass pair corroborates;
             # disagreements become audit-only candidate rows (no status change).
             from dwg_audit.audit.superworks_extractor import corroborate_backplate_virtual_pairs
-            pairs, sw_backplate_contradictions = corroborate_backplate_virtual_pairs(pairs)
+            pairs, sw_backplate_contradictions = corroborate_backplate_virtual_pairs(pairs, context=shared_context)
             from dwg_audit.audit.superworks_extractor import supersede_backplate_row_misreads
             pairs, superworks_supersession = supersede_backplate_row_misreads(pairs, superworks_supersession, sw_backplate_contradictions)
 
@@ -499,6 +501,11 @@ def analyze_input_root(
             mark_component_mapping_endpoint_covered_ordinary_pairs(
                 pairs,
                 authoritative_component_pairs,
+            )
+            from dwg_audit.audit.drawn_connector_paths import extract_drawn_connector_paths
+            extract_drawn_connector_paths(
+                audit_pages, audit_texts, audit_lines, primitive_segments,
+                superworks.connect_dots if superworks is not None else (), line_groups, pairs,
             )
             from dwg_audit.audit.recognition_coordinator import finalize_evidence
             pairs = finalize_evidence(pairs, shared_context)

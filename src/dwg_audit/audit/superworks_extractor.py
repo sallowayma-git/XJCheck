@@ -7,15 +7,16 @@ import json
 import math
 import re
 import time
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, replace
 
-from dwg_audit.domain.models import Pair, SwPort, LineGroup
+from dwg_audit.domain.models import Pair, SwPort, LineGroup, is_dxf_invisible_text, is_invisible_text
 from dwg_audit.audit.superworks_device_internal import DEVICE_INTERNAL, device_internal_verdict, label_of
-from dwg_audit.audit.superworks_wire_walk import (device_frame, inside_rect, mark_touches, rectangles,
+from dwg_audit.audit.superworks_wire_walk import (WALK_POINT_TOL, device_frame, inside_rect, mark_touches, rectangles,
                                                  segment_index as walk_segment_index, walk_wire)
 from dwg_audit.extract.superworks_loggen import SYMB2_IDENTITY_SOURCE, SYMB2_STATUS
-from dwg_audit.extract.superworks_semantics import (CONNECT_ANCHOR_COINCIDENT_TOL,
+from dwg_audit.extract.superworks_semantics import (CONNECT_ANCHOR_COINCIDENT_TOL, PART_MARKER_CONNECT_METHOD,
     SuperworksData, normalize)
 
 _TRUE_CONFLICTS = {
@@ -35,6 +36,7 @@ SELF_CONNECTION_REASONS = {
 }
 
 _COMPONENT_VIEW_CATEGORIES = {"元件接线图", "背板接线图", "背板表格型图"}
+_STANDARD_WIRE_LAYERS = {"0", "CONNECT"}
 
 
 def _id(key):
@@ -194,6 +196,159 @@ class WireNetwork:
                 visited.add(neighbor)
                 queue.append((neighbor,path+[line_id]))
         return list(found.values())
+
+    @staticmethod
+    def recover_paths(lines, dots, member_ids, ports, index, routes=()):
+        """Find unambiguous source-LINE chains that the legacy groups could not represent."""
+        source = {line.line_id: line for line in lines
+                  if not line.source_block_name and line.source_entity_type == "LINE"
+                  and line.layer.upper() not in {"BORDER", "DIM", "DEFPOINTS"}}
+        candidates = {line_id: line for line_id, line in source.items()
+                      if line.length > WALK_POINT_TOL
+                      and (line_id in member_ids or line.layer.upper() in _STANDARD_WIRE_LAYERS)}
+        missing = {line_id for line_id, line in candidates.items()
+                   if line_id not in member_ids and line.layer == "0"}
+        custom = {line_id: line for line_id, line in source.items()
+                  if line.layer.upper() not in _STANDARD_WIRE_LAYERS and line.length > WALK_POINT_TOL
+                  and line.dxf_visible is True and line.native_wire_style}
+        custom_styles = ({line.native_wire_style for line in custom.values()}
+                         if routes and custom.keys() - member_ids else set())
+        if not missing and not custom_styles:
+            return
+
+        points = {(line_id, side): point for line_id, line in source.items()
+                  for side, point in enumerate(((line.start_x, line.start_y), (line.end_x, line.end_y)))}
+        by_axis = [sorted((point[axis], end) for end, point in points.items()) for axis in (0, 1)]
+        coordinates = [[value for value, _ in positions] for positions in by_axis]
+
+        def nearby(a, b):
+            lower = [min(x, y) - WALK_POINT_TOL for x, y in zip(a, b)]
+            upper = [max(x, y) + WALK_POINT_TOL for x, y in zip(a, b)]
+            ranges = [(bisect_left(values, low), bisect_right(values, high))
+                      for values, low, high in zip(coordinates, lower, upper)]
+            axis = min((0, 1), key=lambda i: ranges[i][1] - ranges[i][0])
+            other_axis = 1 - axis
+            for _, end in by_axis[axis][slice(*ranges[axis])]:
+                if lower[other_axis] <= points[end][other_axis] <= upper[other_axis]:
+                    yield end
+
+        def neighbors(end):
+            point = points[end]
+            return [other for other in nearby(point, point)
+                    if other[0] != end[0] and math.dist(point, points[other]) <= WALK_POINT_TOL]
+
+        by_handle = {line.handle: line_id for line_id, line in source.items()}
+        contacts = defaultdict(list)
+        for port in ports:
+            for contact in port.wire_contacts:
+                end = by_handle.get(contact["wire_handle"]), contact["wire_side"]
+                if end in points and math.dist(points[end], (contact["x"], contact["y"])) <= 1e-5:
+                    contacts[end].append((port, contact))
+
+        def port_at(end):
+            nearby_ports = index.find(*points[end])
+            physical = [p for p in nearby_ports if not _foreign_copy(p, nearby_ports)]
+            if len(physical) != 1:
+                return None
+            result = next(((p, contact) for p, contact in contacts.get(end, ()) if p is physical[0]), None)
+            if result is None:
+                return None
+            port, _ = result
+            if (not port.endpoint_identity or not port.marker_handle or not port.insert_handle
+                    or not port.validation.get("port_touched_by_wire") or _true_conflicts(port.reason_codes)):
+                return None
+            return result
+
+        # A LOGGEN handle names one LINE. Both registered pins have to touch
+        # that LINE at opposite ends before its style can certify other segments.
+        styles = {}
+        for route in routes if custom_styles else ():
+            if (route["source_kind"] != "LOGGEN" or route["wire_entity_kinds"] != ["LINE"]
+                    or len(route["wire_handles"]) != 1 or len(route["ends"]) != 2):
+                continue
+            handle, = route["wire_handles"]
+            line_id = by_handle.get(handle)
+            if line_id is None:
+                continue
+            line = source[line_id]
+            if line.dxf_visible is not True or line.native_wire_style not in custom_styles:
+                continue
+            first, last = port_at((line_id, 0)), port_at((line_id, 1))
+            if (not first or not last or first[0].symbol_id == last[0].symbol_id
+                    or _key(first[0].endpoint_identity) == _key(last[0].endpoint_identity)):
+                continue
+            physical = {(port.insert_handle, str(port.port_number)) for port in (first[0], last[0])}
+            recorded = {(end["terminal_handle"], str(end["port_number"])) for end in route["ends"]
+                        if end["terminal_handle_kind"] == "INSERT"}
+            if len(physical) == 2 and physical == recorded:
+                reference = (handle, route["source_handle"])
+                styles[line.native_wire_style] = min(styles.get(line.native_wire_style, reference), reference)
+
+        confirmed_custom = {line_id: line for line_id, line in custom.items()
+                            if line.native_wire_style in styles}
+        added_ids = confirmed_custom.keys() - candidates.keys()
+        candidates.update(confirmed_custom)
+        if not missing and not added_ids:
+            return
+
+        def is_interior(point, a, b):
+            return (math.dist(point, a) > WALK_POINT_TOL and math.dist(point, b) > WALK_POINT_TOL
+                    and _segment_distance(point, a, b) <= WALK_POINT_TOL)
+
+        def has_interior_junction(steps):
+            # An endpoint on another segment's interior is a possible branch.
+            # A plain interior/interior crossing only joins at an explicit dot.
+            for start, finish in steps:
+                a, b = points[start], points[finish]
+                if any(is_interior(points[other], a, b) for other in nearby(a, b) if other[0] != start[0]):
+                    return True
+                if any(is_interior((dot.x, dot.y), a, b) for dot in dots):
+                    return True
+            # Also catch a path end on the interior of a longer outside segment.
+            used = {start[0] for start, _ in steps}
+            path_points = {points[end] for step in steps for end in step}
+            for line_id in source.keys() - used:
+                a, b = points[line_id, 0], points[line_id, 1]
+                if any(is_interior(point, a, b) for point in path_points
+                       if min(a[0], b[0]) - WALK_POINT_TOL <= point[0] <= max(a[0], b[0]) + WALK_POINT_TOL
+                       and min(a[1], b[1]) - WALK_POINT_TOL <= point[1] <= max(a[1], b[1]) + WALK_POINT_TOL):
+                    return True
+            return False
+
+        starts = (end for end in contacts if end[0] in candidates)
+        for start in sorted(starts, key=lambda end: (points[end], candidates[end[0]].handle)):
+            left = port_at(start)
+            if not left or neighbors(start):
+                continue
+            entrance = start
+            steps = []
+            seen = set()
+            while entrance[0] not in seen:
+                line_id, side = entrance
+                exit_end = line_id, 1 - side
+                steps.append((entrance, exit_end))
+                seen.add(line_id)
+                onward = neighbors(exit_end)
+                if index.find(*points[exit_end]):
+                    right = port_at(exit_end)
+                    uses_custom = bool(seen & added_ids)
+                    if (not onward and right and points[start] < points[exit_end]
+                            and len(steps) > 1 and (seen & missing or uses_custom)
+                            and left[0].symbol_id != right[0].symbol_id
+                            and _key(left[0].endpoint_identity) != _key(right[0].endpoint_identity)
+                            and (not uses_custom or all(
+                                line_id in confirmed_custom or (
+                                    source[line_id].layer.upper() in _STANDARD_WIRE_LAYERS
+                                    and source[line_id].dxf_visible is True)
+                                for line_id in seen))
+                            and not has_interior_junction(steps)):
+                        yield (left, right, [(candidates[a[0]], points[a], points[b]) for a, b in steps],
+                               styles if uses_custom else {})
+                    break
+                if (len(onward) != 1 or onward[0][0] not in candidates
+                        or neighbors(onward[0]) != [exit_end] or index.find(*points[onward[0]])):
+                    break
+                entrance = onward[0]
 
 
 def _endpoint(ports, path=None):
@@ -1880,13 +2035,14 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
     contacts={(p.sheet_id,c["wire_handle"]) for p in data.ports for c in p.wire_contacts}
     source_handles = {line.line_id: line.handle for line in lines}
 
-    def observe(group, state, left=None, right=None, reasons=()):
+    def observe(group, state, left=None, right=None, reasons=(), **extra):
         handles = sorted({source_handles.get(member, member) for member in group.member_line_ids})
         key = f"{group.file_id}:{group.sheet_id}:wire:{','.join(handles)}:{group.start_x:.9f},{group.start_y:.9f}:{group.end_x:.9f},{group.end_y:.9f}"
         data.resolution_observations.append({"record_id": _id(key), "object_key": key,
             "file_id": group.file_id, "sheet_id": group.sheet_id, "line_group_id": group.line_group_id,
             "state": state, "reason_codes": list(reasons), "source_handles": handles,
-            "left": left, "right": right, "coords": [group.start_x, group.start_y, group.end_x, group.end_y]})
+            "left": left, "right": right, "coords": [group.start_x, group.start_y, group.end_x, group.end_y],
+            **extra})
     # Preserve every legacy group. Supplemental groups are one-to-one source-wire
     # references, not a regrouping of old geometry or an inferred internal union.
     for line in lines:
@@ -1913,6 +2069,64 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
     if native_only and shared_context is not None:
         shared_context.supplemental_for = dict(supplemental_for)
 
+    recovered = {}
+    path_owner = {}
+    path_fragments = defaultdict(list)
+    if native_only or shared_context is None:
+        lines_by_scope = defaultdict(list)
+        for line in lines:
+            if line.sheet_id in indices:
+                lines_by_scope[line.file_id, line.sheet_id].append(line)
+        groups_by_scope = defaultdict(list)
+        for group in line_groups:
+            groups_by_scope[group.file_id, group.sheet_id].append(group)
+        dots_by_scope = defaultdict(list)
+        for dot in data.connect_dots:
+            dots_by_scope[dot.file_id, dot.sheet_id].append(dot)
+        routes_by_scope = {(page.file_id, page.sheet_id): page.routes for page in data.wire_route_pages}
+        for (file_id, sheet_id), source_lines in lines_by_scope.items():
+            scope = file_id, sheet_id
+            for first, last, steps, styles in WireNetwork.recover_paths(
+                    source_lines, dots_by_scope[scope], represented,
+                    [p for p in ports_by_sheet[sheet_id] if p.file_id == file_id], indices[sheet_id],
+                    routes_by_scope.get(scope, ())):
+                members = [line.line_id for line, _, _ in steps]
+                handles = [line.handle for line, _, _ in steps]
+                path_id = "GWSW" + hashlib.sha256(f"{file_id}:{sheet_id}:path:{','.join(handles)}".encode()).hexdigest()[:16]
+                group_key = sheet_id, path_id
+                start, end = steps[0][1], steps[-1][2]
+                group = LineGroup(path_id, sheet_id, file_id, *start, *end,
+                    sum(line.length for line, _, _ in steps), 1.0, members,
+                    sorted({line.layer for line, _, _ in steps}), "polyline")
+                path = {
+                    "segments": [{"line_id": line.line_id, "handle": line.handle, "layer": line.layer,
+                                  "start": list(a), "end": list(b)} for line, a, b in steps],
+                    "junctions": [{"from": list(a), "to": list(b), "gap": math.dist(a, b)}
+                                  for (_, _, a), (_, b, _) in zip(steps, steps[1:])],
+                    "start_contact": {"port_id": first[0].record_id, "marker_handle": first[0].marker_handle, **first[1]},
+                    "end_contact": {"port_id": last[0].record_id, "marker_handle": last[0].marker_handle, **last[1]},
+                }
+                for segment, (line, _, _) in zip(path["segments"], steps):
+                    if line.native_wire_style in styles and line.layer.upper() not in _STANDARD_WIRE_LAYERS:
+                        anchor_handle, route_handle = styles[line.native_wire_style]
+                        segment["wire_style_evidence"] = {"style": line.native_wire_style,
+                            "anchor_line_handle": anchor_handle, "loggen_record_handle": route_handle}
+                recovered[group_key] = (_endpoint([first[0]]), _endpoint([last[0]]), path)
+                member_set = set(members)
+                for fragment in groups_by_scope[scope]:
+                    if fragment.member_line_ids and member_set.issuperset(fragment.member_line_ids):
+                        fragment_key = sheet_id, fragment.line_group_id
+                        path_owner[fragment_key] = path_id
+                        path_fragments[group_key].append(fragment_key)
+                line_groups.append(group)
+
+    # A supplemental reference on a custom layer records a port contact. Using
+    # those references as graph edges would allow two frame halves to prove
+    # each other after the continuous-path check rejected the closed shape.
+    custom_references = {(group.sheet_id, group.line_group_id) for group in line_groups
+                         if group.line_group_id.startswith("GWSW") and group.orientation != "polyline"
+                         and any(layer.upper() not in _STANDARD_WIRE_LAYERS for layer in group.layer_hints)}
+
     def replace_claims(old,new,key):
         nonlocal output
         original_still_present = len(old)==1 and any(item is old[0] for item in output)
@@ -1933,12 +2147,19 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
         group_key = (group.sheet_id, group.line_group_id)
         if shared_context is not None and not native_only and group_key in shared_context.closed_groups:
             continue
+        if group_key in path_owner:
+            observe(group, "EXCLUDED", reasons=["resolved_by_continuous_wire_path"],
+                    wire_path_group_id=path_owner[group_key])
+            continue
         index=indices.get(group.sheet_id)
         if index is None:
             observe(group, "INCOMPLETE", reasons=["no_sw_ports"])
             continue
         endpoints=[]
-        cached = shared_context.endpoint_cache.get(group_key) if shared_context is not None else None
+        wire_path = recovered.get(group_key)
+        contact_only = group_key in custom_references
+        cached = (wire_path[:2] if wire_path else
+                  shared_context.endpoint_cache.get(group_key) if shared_context is not None else None)
         for side_index, (x,y) in enumerate(((group.start_x,group.start_y),(group.end_x,group.end_y))):
             if cached is not None:
                 endpoints.append(cached[side_index])
@@ -1946,9 +2167,13 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
             direct=index.find(x,y)
             if direct:
                 endpoints.append(_endpoint(direct))
+            elif contact_only:
+                endpoints.append(None)
             else:
                 if group.sheet_id not in networks:
-                    members={line_id for g in line_groups if g.sheet_id==group.sheet_id for line_id in g.member_line_ids}
+                    members={line_id for g in line_groups if g.sheet_id==group.sheet_id and g.orientation!="polyline"
+                             and (g.sheet_id, g.line_group_id) not in custom_references
+                             for line_id in g.member_line_ids}
                     networks[group.sheet_id]=WireNetwork([l for l in lines if l.sheet_id==group.sheet_id],
                         [d for d in data.connect_dots if d.sheet_id==group.sheet_id],members)
                 reachable=networks[group.sheet_id].reachable(x,y,index,set(group.member_line_ids))
@@ -1956,7 +2181,7 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
         if shared_context is not None:
             shared_context.endpoint_cache[group_key] = endpoints
         left,right=endpoints
-        old=pairs_by_group.get((group.sheet_id,group.line_group_id),[])
+        old = [pair for key in [group_key, *path_fragments.get(group_key, ())] for pair in pairs_by_group.get(key, ())]
         origin = "metadata_wire_reference" if group.line_group_id.startswith("GWSW") else "legacy_line_group"
         for side, endpoint in (("left", left), ("right", right)):
             if not endpoint:
@@ -1968,6 +2193,9 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
                     "identity_resolved": bool(endpoint.get("value")),
                     "wire_touched": bool(endpoint.get("wire_touched")),
                     "network_line_ids": endpoint.get("network_line_ids", [])})
+        if contact_only:
+            observe(group, "INCOMPLETE", left, right, ["custom_layer_requires_wire_proof"])
+            continue
         if not left and not right:
             observe(group, "INCOMPLETE", reasons=["no_sw_endpoint"])
             continue
@@ -2026,7 +2254,10 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
             sheet_id=group.sheet_id,file_id=group.file_id,coords=(group.start_x,group.start_y,group.end_x,group.end_y),
             scope_id=group.line_group_id,left=left,right=right,origin=origin,conflicts=conflicts,
             strip_relation=strip_relation,page_map=page_map)
-        observe(group, "CONFIRMED_CONFLICT" if conflicts else "RESOLVED", left, right, conflicts)
+        if wire_path:
+            new.evidence["superworks"]["wire_path"] = wire_path[2]
+        observe(group, "CONFIRMED_CONFLICT" if conflicts else "RESOLVED", left, right, conflicts,
+                **({"wire_path": wire_path[2]} if wire_path else {}))
         replace_claims(old,[new],f"wire:{group.sheet_id}:{group.line_group_id}")
 
     # F1: a wire drawn across one symbol has its span split at the port.  Both
@@ -2165,6 +2396,9 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
     def retire_claims(old,kept,key):
         """Remove legacy claims that a native pair already covers. The native pair is already in output."""
         nonlocal output
+        from dwg_audit.audit.terminal_identity import native_pin_is_verified
+        if not kept or not all(native_pin_is_verified(pair) for pair in kept):
+            return
         removed={id(p) for p in old}
         output=[p for p in output if id(p) not in removed]
         for before in old:
@@ -2194,12 +2428,27 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
                    and (p.evidence.get("superworks") or {}).get("connection_handle")==label.text.get("handle")]
             retire_claims(legacy,owned,f"part:{label.record_id}")
             continue
-        true_conflicts=_true_conflicts(label.reason_codes)
-        if not label.endpoint_identity or label.reason_codes:
+        marker_witness = label.validation.get(PART_MARKER_CONNECT_METHOD)
+        support_line_id = line_id_by_handle.get((label.file_id, label.sheet_id, label.line_handle))
+        reasons = list(label.reason_codes)
+        if marker_witness:
+            part = next((p for p in data.part_instances if p.record_id == label.part_id), None)
+            body_text = text_map.get(part.label.get("text_id")) if part else None
+            dest_text = text_map.get(label.text.get("text_id"))
+            dest_value = _clean_sw_endpoint_value(label.text.get("value"))
+            if (not support_line_id or not body_text or not dest_text or body_text.text_id == dest_text.text_id
+                    or not re.fullmatch(r"[A-Za-z0-9]+(?:[-./][A-Za-z0-9]+)*", dest_value)
+                    or not all((text.file_id, text.sheet_id) == (label.file_id, label.sheet_id)
+                               and text.handle == handle and not text.source_block_name
+                               and not is_dxf_invisible_text(text) and not is_invisible_text(text)
+                               for text, handle in ((body_text, part.label["handle"]), (dest_text, label.text["handle"])))):
+                reasons.append("incomplete_part_marker_leader_sources")
+        true_conflicts=_true_conflicts(reasons)
+        if not label.endpoint_identity or reasons:
             data.resolution_observations.append({"record_id": _id(f"connect:{label.record_id}"),
                 "object_key": f"connect:{label.record_id}", "file_id": label.file_id, "sheet_id": label.sheet_id,
                 "line_group_id": None, "state": "CONFIRMED_CONFLICT" if true_conflicts else "INCOMPLETE",
-                "reason_codes": true_conflicts or list(label.reason_codes) or ["component_pin_unresolved"],
+                "reason_codes": true_conflicts or reasons or ["component_pin_unresolved"],
                 "left": {"value": label.endpoint_identity}, "right": label.text,
                 "coords": [label.start_x, label.start_y, label.end_x, label.end_y],
                 "source_handles": [label.line_handle], "connect_label_id": label.record_id})
@@ -2207,7 +2456,7 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
                 current=next((item for item in output if item.pair_id==p.pair_id),p)
                 evidence=copy.deepcopy(current.evidence)
                 evidence.setdefault("superworks_constraints",[]).append({"source":"superworks","connect_label_id":label.record_id,
-                    "reason_codes":label.reason_codes,"true_conflicts":true_conflicts})
+                    "reason_codes":reasons,"true_conflicts":true_conflicts})
                 if true_conflicts:
                     evidence["sw_conflicts"]=sorted(set(evidence.get("sw_conflicts",[]))|set(true_conflicts))
                 index=output.index(current)
@@ -2216,9 +2465,26 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
         values=[v for v in (_clean_sw_endpoint_value(p) for p in re.split(r"[,，]",label.text.get("value",""))) if v]
         part=next(p for p in data.part_instances if p.record_id==label.part_id)
         part_ports=[port for port in part.ports if str(port.get("port_number"))==str(label.port_number)
-                    and port.get("endpoint_identity")==label.endpoint_identity]
+                    and (port.get("record_id") == marker_witness["port_id"] if marker_witness
+                         else port.get("endpoint_identity")==label.endpoint_identity)]
         port=part_ports[0] if len(part_ports)==1 else {}
-        support_line_id=line_id_by_handle.get((label.file_id, label.sheet_id, label.line_handle))
+        touching_ports = [
+            candidate for candidate in part.ports
+            if any(contact.get("wire_handle") == label.line_handle for contact in candidate.get("wire_contacts", ()))
+        ]
+        pin_geometry = None
+        if (len(touching_ports) == 1 and touching_ports[0] is port
+                and port.get("validation", {}).get("definition_path") == part.instance_path
+                and part.validation.get("reciprocal_ok") is True):
+            pin_geometry = {
+                "marker_handle": port["marker_handle"],
+                "marker_endpoints": [[port["start_x"], port["start_y"]], [port["end_x"], port["end_y"]]],
+                "contact_tolerance": port["tolerance"],
+                "nearest_rejected": (port.get("pin") or {}).get("nearest_rejected"),
+                "label_anchor": [label.text.get("anchor_x"), label.text.get("anchor_y")],
+                "port_number_unique": sum(candidate.get("port_number") == port["port_number"]
+                                          for candidate in part.ports) == 1,
+            }
         producer_groups=[g for g in groups_by_member.get(support_line_id,[]) if support_line_id] if support_line_id else []
         if len(producer_groups)==1:
             line_group_id=producer_groups[0].line_group_id
@@ -2234,16 +2500,19 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
         new=[]
         for destination in values:
             evidence=copy.deepcopy(old[0].evidence) if old else {}
+            pin = {} if marker_witness else port.get("pin") or {}
+            resolution_method = PART_MARKER_CONNECT_METHOD if marker_witness else pin.get("resolution_method")
+            independent = bool(marker_witness or pin.get("independent_verification"))
             evidence.update(structured_source="component_mapping",
-                native_resolution_state="RESOLVED" if (port.get("pin") or {}).get("independent_verification") else "AMBIGUOUS",
+                native_resolution_state="RESOLVED" if independent else "AMBIGUOUS",
                 component_submode="superworks_connect_line_port",logical_endpoint=label.endpoint_identity,
                 external_endpoint=destination,external_endpoint_raw=label.text.get("value"),
                 external_endpoint_split=destination,external_endpoint_text_id=label.text.get("text_id"),
                 component_body=part.block_name,component_body_text_id=part.label.get("text_id"),
-                component_port=label.port_number,component_port_text_id=(port.get("pin") or {}).get("text_id"),
+                component_port=label.port_number,component_port_text_id=pin.get("text_id"),
                 # F4d: a pin resolved only by strip_reverse_corroboration is never an independent check.
-                pin_resolution_method=(port.get("pin") or {}).get("pin_resolution_method") or (port.get("pin") or {}).get("resolution_method"),
-                independent_pin_verification=bool((port.get("pin") or {}).get("independent_verification", False)),
+                pin_resolution_method=pin.get("pin_resolution_method") or resolution_method,
+                independent_pin_verification=independent,
                 component_block_name=part.block_name,line_group_id=line_group_id,
                 supporting_line_ids=[support_line_id] if support_line_id else [],
                 ordinary_pair_eligible=False,electrical_union_eligible=False,
@@ -2254,20 +2523,43 @@ def extract_superworks_pairs(data: SuperworksData, *, pages, texts, lines, line_
                     record_id=label.record_id,page=page_map.get(label.sheet_id)),
                 superworks={"source":"superworks","part_id":label.part_id,"instance_path":part.instance_path,
                     "symbol_handle":part.insert_handle,"port_number":label.port_number,
-                    "port_id":port.get("record_id"),"port_resolution_method":(port.get("pin") or {}).get("resolution_method"),
-                    "corroborating_strip_text_ids":(port.get("pin") or {}).get("corroborating_strip_text_ids",[]),
+                    "port_id":port.get("record_id"),"port_resolution_method":resolution_method,
+                    "corroborating_strip_text_ids":pin.get("corroborating_strip_text_ids",[]),
                     "label_handle":part.label.get("handle"),"label_text_id":part.label.get("text_id"),
                     "connection_handle":label.text.get("handle"),"connection_text_id":label.text.get("text_id"),
                     "connect_line_handle":label.line_handle,"connect_line_id":support_line_id,
                     "connect_line_geometry_unique":not label.reason_codes},sw_conflicts=[])
+            if pin_geometry:
+                evidence["superworks"]["physical_marker"] = pin_geometry
+            left_x, left_y = label.start_x, label.start_y
+            right_x, right_y = label.end_x, label.end_y
+            if marker_witness:
+                evidence["physical_pin_witness"] = {
+                    **marker_witness, "source": PART_MARKER_CONNECT_METHOD,
+                    "instance_path": part.instance_path,
+                    "instance_label_handle": part.label["handle"],
+                    "instance_label_text_id": part.label["text_id"],
+                    "connect_line_handle": label.line_handle,
+                    "connect_line_id": support_line_id,
+                    "destination_handle": label.text["handle"],
+                    "destination_text_id": label.text["text_id"],
+                }
+                left_x, left_y = marker_witness["contact"]
+                right_x, right_y = marker_witness["destination_anchor"]
             new.append(Pair(pair_id=_id(f"{label.record_id}:{destination}"),line_group_id=line_group_id,
                 sheet_id=label.sheet_id,file_id=label.file_id,selected_pair_candidate_id=None,
                 left_value=label.endpoint_identity,right_value=destination,confidence=.99,status="pass",confidence_bucket="high",
                 rationale="SuperWORKS part and destination with uniquely resolved physical pin",pair_kind="component_mapping",evidence=evidence,
                 left_text_id=part.label.get("text_id"),right_text_id=label.text.get("text_id"),
-                left_coord_x=label.start_x,left_coord_y=label.start_y,right_coord_x=label.end_x,right_coord_y=label.end_y,
+                left_coord_x=left_x,left_coord_y=left_y,right_coord_x=right_x,right_coord_y=right_y,
                 pair_key=f"{label.endpoint_identity}->{destination}"))
-        replace_claims(old,new,f"part:{label.record_id}")
+        from dwg_audit.audit.terminal_identity import native_pin_is_verified
+        if all(native_pin_is_verified(pair) for pair in new):
+            replace_claims(old,new,f"part:{label.record_id}")
+        else:
+            # Keep the existing geometric claim until the native pin proposal
+            # has a physical witness. Later reconciliation may bind or dispute it.
+            output.extend(new)
     _fill_one_sided_pairs_from_connect_labels(output, data.connect_labels, line_groups, audit_ids, ledger, text_map, lines=lines)
     # Wire-route admission runs after every line-group, strip and component producer, and before the
     # dictionary check, so admitted pairs receive the same warnings and strip contract as other SW pairs.
@@ -2788,6 +3080,10 @@ def _ends_equivalent(legacy_value, sw_value, sw_aliases=()):
     sw_clean = _clean_sw_endpoint_value(sw_value)
     if not legacy_clean or not sw_clean:
         return False
+    from dwg_audit.audit.terminal_identity import parse_device_port
+    legacy_port, sw_port = parse_device_port(legacy_clean), parse_device_port(sw_clean)
+    if legacy_port is not None and legacy_port == sw_port:
+        return True
     if _identities_agree(legacy_clean, sw_clean) and _identities_agree(sw_clean, legacy_clean):
         return True
     alias_keys = {_key(_clean_sw_endpoint_value(alias)) for alias in sw_aliases or [] if alias}
@@ -2819,15 +3115,18 @@ def supersede_legacy_duplicates_of_sw(pairs, ledger):
     for entry in ledger:
         ledger_ids.add((entry.get("old_pair") or {}).get("pair_id"))
         ledger_ids.update(item.get("pair_id") for item in entry.get("new_pairs") or [])
+    from dwg_audit.audit.terminal_identity import global_identity_eligible
     sw_by_sheet = defaultdict(list)
     for pair in pairs:
-        if pair.status == "pass" and _is_sw_produced_pair(pair):
+        if pair.status == "pass" and _is_sw_produced_pair(pair) and global_identity_eligible(pair):
             sw_by_sheet[(pair.file_id, pair.sheet_id)].append(pair)
     if not sw_by_sheet:
         return pairs, ledger
     result = list(pairs)
     for index, pair in enumerate(pairs):
         if pair.status not in ("pass", "review") or not _is_pure_legacy_pair(pair, ledger_ids):
+            continue
+        if not global_identity_eligible(pair):
             continue
         if (pair.evidence or {}).get("ignored_panel_family_id"):
             continue
@@ -2867,15 +3166,18 @@ def _bp_key(value):
 
 def _bp_identity(value):
     """Backplate identity of a SuperWORKS-style endpoint value, or None when it is not one."""
+    from dwg_audit.audit.terminal_identity import parse_device_port
     key = _bp_key(value)
     if not key:
         return None
     match = _BP_NUMERIC_IDENTITY.match(key)
     if match:
-        return {"device": match.group(1), "row": int(match.group(3)[-2:]), "form": "numeric"}
+        parsed = parse_device_port(key)
+        return {"device": match.group(1), "row": int(match.group(3)[-2:]), "form": "numeric",
+                "plugin": parsed["plugin"] if parsed else None}
     match = _BP_ALPHA_IDENTITY.match(key)
     if match:
-        return {"device": match.group(1), "row": int(match.group(3)), "form": "alpha"}
+        return {"device": match.group(1), "row": int(match.group(3)), "form": "alpha", "plugin": match.group(2)}
     return None
 
 
@@ -2900,7 +3202,7 @@ def _backplate_pass_mapping(pair):
     return mapping if mapping.get("mapping_mode") == "backplate_virtual_table" else None
 
 
-def corroborate_backplate_virtual_pairs(pairs):
+def corroborate_backplate_virtual_pairs(pairs, *, context=None):
     """Corroborate backplate virtual-table pass pairs by same-project SuperWORKS pass pairs on R (P2-BACKPLATE).
 
     Returns (pairs, contradictions). Only evidence is added to a pair that agrees (row, device and terminal R).
@@ -2936,7 +3238,20 @@ def corroborate_backplate_virtual_pairs(pairs):
             row_ok = identity["row"] == int(row)
             device_ok = _bp_device_matches(identity["device"], str(device))
             item = {"sw_pair_id": sw.pair_id, "sw_identity": _bp_key(other), "sw_row": identity["row"],
-                    "sw_device": identity["device"], "same_sheet": same_sheet}
+                    "sw_device": identity["device"], "sw_plugin": identity["plugin"], "same_sheet": same_sheet}
+            if context is not None and same_sheet:
+                from dwg_audit.audit.terminal_identity import virtual_owner, native_pin_is_verified
+                pin = context.text_facts.get((pair.file_id, pair.sheet_id, mapping.get("middle_text_id")))
+                source_value = str(getattr(pin, "normalized_text", "") or "")
+                sw_evidence = sw.evidence or {}
+                sw_part = sw_evidence.get("superworks") or {}
+                item["physical_row_misread_verified"] = bool(
+                    source_value.isdigit() and int(source_value) == identity["row"] != int(row)
+                    and native_pin_is_verified(sw)
+                    and sw_evidence.get("component_port_text_id") == mapping.get("middle_text_id")
+                    and virtual_owner(getattr(pin, "handle", None)) == sw_part.get("symbol_handle")
+                    and sw_part.get("instance_path") in (None, "", f"/{sw_part.get('symbol_handle')}")
+                    and sw.right_text_id == pair.right_text_id and pair.right_text_id)
             if row_ok and device_ok:
                 matches.append(item)
             elif row_ok:
@@ -2950,12 +3265,18 @@ def corroborate_backplate_virtual_pairs(pairs):
                 "sw_pair_id": best["sw_pair_id"], "match": BACKPLATE_CORROBORATION_MATCH,
                 "sw_identity": best["sw_identity"], "same_sheet": best["same_sheet"],
                 "row_number": int(row), "device": str(device), "partner_count": len(matches)}
+            # This evidence only corroborates the fields named by `match`.
+            # Full identity is admitted separately using a shared physical pin.
+            evidence["sw_backplate_corroboration"]["identity_scope"] = "partial"
+            evidence["sw_backplate_corroboration"]["plugin_candidates"] = sorted(
+                {str(item["sw_plugin"]) for item in matches if item.get("sw_plugin")})
             result[index] = replace(pair, evidence=evidence)
             continue
         for kind, items in (("same_sheet_row_conflict", row_diff), ("device_prefix_differs", device_diff)):
             if not items:
                 continue
-            first = sorted(items, key=lambda item: (not item["same_sheet"], item["sw_pair_id"]))[0]
+            first = sorted(items, key=lambda item: (not item.get("physical_row_misread_verified"),
+                                                    not item["same_sheet"], item["sw_pair_id"]))[0]
             contradictions.append({
                 "candidate_id": f"BPC:{pair.pair_id}:{kind}", "contradiction_type": kind,
                 "pair_id": pair.pair_id, "file_id": pair.file_id, "sheet_id": pair.sheet_id,
@@ -2967,6 +3288,7 @@ def corroborate_backplate_virtual_pairs(pairs):
                 "sw_pair_id": first["sw_pair_id"], "sw_identity": first["sw_identity"],
                 "sw_row": first["sw_row"], "sw_device": first["sw_device"], "sw_same_sheet": first["same_sheet"],
                 "sw_partner_count": len(items),
+                "physical_row_misread_verified": first.get("physical_row_misread_verified", False),
                 "sw_partners": [{k: v for k, v in item.items()} for item in items],
             })
     return result, contradictions
@@ -2991,7 +3313,8 @@ def supersede_backplate_row_misreads(pairs, ledger, contradictions):
     retire = {}
     for item in contradictions:
         item["action"] = "candidate_only"
-        if item["contradiction_type"] in BACKPLATE_ROW_MISREAD_TYPES:
+        if (item["contradiction_type"] in BACKPLATE_ROW_MISREAD_TYPES
+                and item.get("physical_row_misread_verified") is True):
             retire.setdefault(item["pair_id"], item)
     if not retire:
         return pairs, ledger

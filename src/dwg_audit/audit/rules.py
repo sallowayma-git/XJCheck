@@ -8,11 +8,13 @@ from dwg_audit.audit.candidates import GROUND_NETWORK_NAME_PATTERN
 from dwg_audit.audit.candidates import _is_ascending_schematic_terminal_range
 from dwg_audit.audit.graph_builder import PairGraphSummary
 from dwg_audit.extract.text_overlap import overlap_detected_text
+from dwg_audit.extract.superworks_semantics import PART_MARKER_CONNECT_METHOD
 from dwg_audit.audit.graph_builder import build_pair_graph
 from dwg_audit.audit.rule_base import AuditRule
 from dwg_audit.audit.rule_base import IssueFactory
 from dwg_audit.audit.rule_base import RuleContext
 from dwg_audit.audit.issue_triage import classify_and_group_issues
+from dwg_audit.audit.terminal_identity import audit_endpoint_value, global_identity_eligible, identity_problem, is_backplate_pair, native_pin_is_verified, same_verified_pin
 from dwg_audit.audit.rule_base import cluster_issues
 from dwg_audit.audit.rule_base import select_rules
 from dwg_audit.audit.series_chains import is_cross_view_terminal_series_chain
@@ -154,6 +156,8 @@ def _pair_endpoint_identity(pair: Pair, value: object) -> str:
     terminal-header row names the same terminal as that row (7U1D92). Any other
     上接 value is compared by its bare text (上接JD511 -> JD511).
     """
+    if value == pair.left_value:
+        value = audit_endpoint_value(pair, "left") or value
     text = _compact_endpoint_text(value)
     if not text.startswith(_CONTINUATION_MARK):
         return _terminal_endpoint_identity(value)
@@ -267,16 +271,19 @@ def _same_pin_alias_roots(
             name = parent[name]
         return name
 
-    anchors: dict[tuple[str, str], list[Pair]] = defaultdict(list)
+    anchors: dict[tuple[str, str, str], list[Pair]] = defaultdict(list)
     for pair in pin_index.get(_terminal_endpoint_identity(right_value), ()):
-        anchors[(str(pair.sheet_id or ""), str(pair.right_text_id))].append(pair)
+        anchors[(str(pair.file_id or ""), str(pair.sheet_id or ""), str(pair.right_text_id))].append(pair)
     for records in anchors.values():
         kinds = {pair.pair_kind for pair in records}
         if "table_mapping" not in kinds or not kinds & _PIN_NAME_COMPONENT_PAIR_KINDS:
             continue
-        names = [_pair_endpoint_identity(pair, pair.left_value) for pair in records]
-        for name in names[1:]:
-            parent[find(name)] = find(names[0])
+        for first in records:
+            for second in records:
+                if (first.pair_kind == "table_mapping" and second.pair_kind in _PIN_NAME_COMPONENT_PAIR_KINDS
+                        and same_verified_pin(first, second)):
+                    parent[find(_pair_endpoint_identity(first, first.left_value))] = find(
+                        _pair_endpoint_identity(second, second.left_value))
     return {name: find(name) for name in effective_lefts}
 
 
@@ -434,6 +441,9 @@ def build_issues(
     sheets: list[SheetRecord],
     config: dict,
     terminal_candidates: list[TerminalCandidate] | None = None,
+    *,
+    cross_page_reference_candidates: list[dict] | None = None,
+    native_branch_nets=None,
 ) -> list[Issue]:
     enabled = set(config.get("rules", {}).get("enable", []))
     group_map = {group.line_group_id: group for group in line_groups}
@@ -450,15 +460,70 @@ def build_issues(
         group_map=group_map,
         sheet_map=sheet_map,
         issue_factory=IssueFactory(issue_ids=IdFactory("I"), group_map=group_map, sheet_map=sheet_map),
+        native_branch_nets=native_branch_nets,
     )
     issues: list[Issue] = []
     from dwg_audit.audit.superworks_extractor import build_superworks_issues
     issues.extend(build_superworks_issues(context))
+    issues.extend(_run_terminal_identity_gaps(context))
+    if cross_page_reference_candidates and "R-CROSS-PAGE-CONFLICT" in enabled:
+        from dwg_audit.audit.superworks_cross_page import build_cross_page_reference_issues
+        issues.extend(build_cross_page_reference_issues(context, cross_page_reference_candidates))
     for rule in select_rules(_RULES, enabled):
         issues.extend(rule.runner(context))
     # First merge technical duplicates, then attach user-facing handling buckets
     # and review groups so the workbench can triage hundreds of findings.
     return classify_and_group_issues(cluster_issues(issues))
+
+
+def _run_terminal_identity_gaps(context: RuleContext) -> list[Issue]:
+    """Preserve unresolved objects without inventing a cross-page wiring conflict."""
+    grouped = defaultdict(list)
+    for pair in context.pairs:
+        problem = identity_problem(pair)
+        if problem is None:
+            continue
+        mapping = _table_mapping_evidence(pair)
+        sw = (pair.evidence or {}).get("superworks") or {}
+        physical = problem.get("physical_key") or []
+        if problem.get("switch_contact"):
+            key = pair.file_id, pair.sheet_id, problem["device_frame_handle"], "switch_contact"
+        else:
+            key = (pair.file_id, pair.sheet_id,
+                   physical[2] if len(physical) > 2 else sw.get("instance_path"),
+                   mapping.get("header_text_id") or "native_pin")
+        grouped[key].append((pair, problem))
+    issues = []
+    for rows in grouped.values():
+        pairs = [pair for pair, _ in rows]
+        missing = sorted({field for _, problem in rows for field in problem.get("missing_fields", [])})
+        conflicts = [item for _, problem in rows for item in problem.get("conflicts", [])]
+        if rows[0][1].get("switch_contact"):
+            pairs.sort(key=lambda pair: (pair.evidence["wire_path"]["end_contact"]["role"], pair.pair_id))
+            issues.append(context.issue_factory.build(
+                "R-TERMINAL-IDENTITY", "review", pairs[0], "Open switch contact pin numbers could not be verified.",
+                title="开关触点针号待确认",
+                explanation="已定位接插件至开关各触点的图面接线。开关触点缺少可核实的针号，开口两侧分别保留定位。",
+                recommended_action="如需按针号核对接线，请查对开关端子图或针脚定义。",
+                related_pairs=pairs,
+                extra={"identity_state": "INCOMPLETE", "missing_identity_fields": missing,
+                       "local_relation_count": len(pairs), "identity_pair_ids": [pair.pair_id for pair in pairs],
+                       "switch_contact_paths": {pair.pair_id: pair.evidence["wire_path"] for pair in pairs},
+                       "connector_preview_segments": pairs[0].evidence["wire_path"]["segments"]}))
+            continue
+        issues.append(context.issue_factory.build(
+            "R-TERMINAL-IDENTITY", "review", pairs[0],
+            "Terminal identity is incomplete or has incompatible physical evidence.",
+            title="端子身份依据不一致" if conflicts else "插件端子身份待确认",
+            explanation=("同一物理端子的身份依据不一致，已保留各项证据，需要核对插件号、针脚和标注。"
+                         if conflicts else "已保留局部接线和定位，但装置、插件或物理针脚的身份依据尚不完整，暂不能据此认定跨页接线冲突。"),
+            recommended_action="核对图中的装置标识、插件编号及针脚标注。",
+            related_pairs=pairs,
+            extra={"identity_state": "AMBIGUOUS" if conflicts else "INCOMPLETE",
+                   "missing_identity_fields": missing, "identity_evidence_conflicts": conflicts,
+                   "local_relation_count": sum(bool(problem.get("local_relation_verified")) for _, problem in rows),
+                   "identity_pair_ids": [pair.pair_id for pair in pairs]}))
+    return issues
 
 
 def _run_pair_missing_side(context: RuleContext) -> list[Issue]:
@@ -867,6 +932,8 @@ def _run_pair_low_confidence(context: RuleContext) -> list[Issue]:
     for pair in context.pairs:
         if pair.status == "discard":
             continue
+        if identity_problem(pair) is not None:
+            continue  # The grouped identity review retains this object and its location.
         if (
             not _ordinary_pair_eligible(pair)
             and pair.pair_kind != "component_mapping"
@@ -957,23 +1024,241 @@ def _run_duplicate_same_line(context: RuleContext) -> list[Issue]:
     return issues
 
 
+def _schematic_port_anchor(pair: Pair) -> tuple[str, ...] | None:
+    evidence = pair.evidence or {}
+    if (
+        _legacy_inline_component_view(pair) != "schematic_inline_two_port"
+        or not str(pair.right_value or "").isdigit()
+        or not pair.file_id or not pair.sheet_id
+        or pair.left_text_id != evidence.get("component_port_text_id")
+        or pair.right_text_id != evidence.get("external_endpoint_text_id")
+        or pair.left_text_id == pair.right_text_id
+    ):
+        return None
+    return (
+        pair.file_id, pair.sheet_id, pair.left_value, evidence["component_block_handle"],
+        evidence["component_port"], evidence["component_body_text_id"], pair.left_text_id, pair.right_text_id,
+    )
+
+
+def _schematic_device_pin_index(
+    pairs: list[Pair],
+) -> dict[tuple[str, ...], dict[tuple[str, str], str]]:
+    """Bind a drawn two-end relation to the device pin verified on its own wire."""
+    pins: dict[tuple[str, ...], dict[tuple[str, str], str]] = defaultdict(dict)
+    for pair in pairs:
+        evidence = pair.evidence or {}
+        route = evidence.get("sw_wire_route") or {}
+        sw = evidence.get("superworks") or {}
+        if (
+            pair.pair_kind != "wire_component_mapping"
+            or pair.status not in {"pass", "review"}
+            or sw.get("source") != "superworks"
+            or evidence.get("sw_conflicts")
+            or route.get("source_kind") != "LOGGEN"
+            or not route.get("wire_handle")
+            or route.get("wire_confirmed") is not True
+            or route.get("review_reasons") not in ([], ["pin_identity_symb2_text_slot"])
+        ):
+            continue
+        for component_side, pin_side in (("left", "right"), ("right", "left")):
+            component = sw.get(component_side) or {}
+            pin = sw.get(pin_side) or {}
+            identity = pin.get("value")
+            validation = pin.get("validation") or {}
+            port_ids = pin.get("port_ids") or []
+            if (
+                component.get("identity_source") != "symb2_text_slot"
+                or component.get("value") != getattr(pair, f"{component_side}_value")
+                or component.get("text_id") != getattr(pair, f"{component_side}_text_id")
+                or pin.get("category") != "装置端子"
+                or not identity
+                or identity != getattr(pair, f"{pin_side}_value")
+                or pin.get("candidate_values") != [identity]
+                or len(port_ids) != 1
+                or pin.get("competing_ports")
+                or pin.get("text_id") != pin.get("pin_text_id")
+                or pin.get("pin_text_id") != getattr(pair, f"{pin_side}_text_id")
+                or not pin.get("pin_handle")
+                or not pin.get("label_text_id")
+                or not pin.get("label_handle")
+                or pin.get("wire_touched") is not True
+                or validation.get("handle_resolved") is not True
+                or validation.get("reciprocal_ok") is not True
+                or validation.get("stale_suspect") is not False
+            ):
+                continue
+            key = (
+                pair.file_id, pair.sheet_id, component.get("value"), component.get("symbol_handle"),
+                component.get("port_number"), component.get("label_text_id"), component.get("pin_text_id"),
+                pin.get("pin_text_id"),
+            )
+            if all(key):
+                pins[key][(identity, port_ids[0])] = pair.pair_id
+    return pins
+
+
+def _cross_page_endpoint_comparisons(
+    pairs: list[Pair],
+    values: dict[str, str],
+    pin_witnesses: dict[str, str],
+) -> tuple[set[str], set[str]]:
+    unbound_schematic = {
+        pair.pair_id for pair in pairs
+        if pair.pair_id not in pin_witnesses and _schematic_port_anchor(pair)
+    }
+    if not unbound_schematic:
+        return set(), set()
+    wiring_view = {
+        pair.pair_id for pair in pairs
+        if (
+            _legacy_inline_component_view(pair) == "accessory_backplate_inline_two_port"
+            or (
+                _superworks_structured_source_kind(pair) == "component_mapping"
+                and (pair.evidence.get("view_scope") or {}).get("view") == "component_diagram"
+            )
+        ) and not str(pair.right_value or "").isdigit()
+    }
+    if not wiring_view:
+        return set(), set()
+    unresolved: set[str] = set()
+    comparable: set[str] = set()
+    for index, first in enumerate(pairs):
+        first_id = first.pair_id
+        if first_id not in values:
+            continue
+        for second in pairs[index + 1:]:
+            second_id = second.pair_id
+            if second_id not in values or first.sheet_id == second.sheet_id:
+                continue
+            first_value, second_value = values[first_id], values[second_id]
+            if first_value == second_value or _values_are_one_terminal_end([first_value, second_value]):
+                continue
+            comparison_ids = {first_id, second_id}
+            if comparison_ids & unbound_schematic and comparison_ids & wiring_view:
+                unresolved.update(comparison_ids)
+            else:
+                comparable.update(comparison_ids)
+    return unresolved, comparable
+
+
+def _part_marker_cross_page_counterpart(pair: Pair) -> bool:
+    evidence = pair.evidence or {}
+    if (pair.status != "pass" or not _is_native_finite_number(pair.confidence) or pair.confidence < .95
+            or evidence.get("native_resolution_state") != "RESOLVED"
+            or evidence.get("sw_conflicts") or not global_identity_eligible(pair)
+            or _is_terminal_strip_bridge_claim(pair)):
+        return False
+    if _superworks_structured_source_kind(pair) in {"table_mapping", "component_mapping"}:
+        return True
+    sw = evidence.get("superworks") or {}
+    if (pair.pair_kind != "wire_component_mapping" or sw.get("source") != "superworks"):
+        return False
+    for side in ("left", "right"):
+        endpoint = sw.get(side) or {}
+        validation = endpoint.get("validation") or {}
+        if (endpoint.get("value") != getattr(pair, f"{side}_value")
+                or endpoint.get("candidate_values") != [endpoint.get("value")]
+                or not endpoint.get("text_id") or endpoint["text_id"] != getattr(pair, f"{side}_text_id")
+                or not endpoint.get("port_ids") or endpoint.get("competing_ports") or not endpoint.get("wire_touched")
+                or validation.get("handle_resolved") is not True or validation.get("reciprocal_ok") is not True
+                or validation.get("stale_suspect")):
+            return False
+    return True
+
+
+def _part_marker_cross_page_conflicts(context: RuleContext, strip_links) -> list[Issue]:
+    """Compare a local component lead against independently admitted source views, in either direction."""
+    def local_marker(pair):
+        return ((pair.evidence or {}).get("physical_pin_witness") or {}).get("source") == PART_MARKER_CONNECT_METHOD
+
+    local_pairs = [pair for pair in context.pairs if local_marker(pair)
+                   and _part_marker_cross_page_counterpart(pair)]
+    if not local_pairs:
+        return []
+
+    local_by_port = defaultdict(list)
+    for pair in local_pairs:
+        local_by_port[audit_endpoint_value(pair, "left")].append(pair)
+    by_port = defaultdict(list)
+    for pair in context.pairs:
+        if not _part_marker_cross_page_counterpart(pair):
+            continue
+        left = audit_endpoint_value(pair, "left")
+        right = audit_endpoint_value(pair, "right")
+        if not left or not right or left == right:
+            continue
+        if left in local_by_port:
+            by_port[left].append((pair, right))
+        if right in local_by_port:
+            by_port[right].append((pair, left))
+
+    issues = []
+    for port, local_group in local_by_port.items():
+        comparisons = {}
+        for local in local_group:
+            local_destination = audit_endpoint_value(local, "right")
+            for other, destination in by_port[port]:
+                if other.file_id == local.file_id or other.sheet_id == local.sheet_id:
+                    continue
+                if (str(local_destination).casefold() == str(destination).casefold()
+                        or _values_are_one_terminal_end([local_destination, destination])):
+                    continue
+                comparisons[local.pair_id] = (local, local_destination)
+                comparisons[other.pair_id] = (other, destination)
+        if not comparisons:
+            continue
+        compared_pairs = [pair for pair, _ in comparisons.values()]
+        values = sorted({value for _, value in comparisons.values()})
+        if _is_strip_recorded_one_end_multi_wire(port, values, strip_links):
+            continue
+        first = next(pair for pair in local_group if pair.pair_id in comparisons)
+        issues.append(context.issue_factory.build(
+            "R-CROSS-PAGE-CONFLICT", "high", first,
+            f"Device port {port} has different destinations in independently resolved drawing views.",
+            title="装置端口跨页对端冲突",
+            explanation="本页由元件实例、端口标记和引线确认的对端，与其他页同一装置端口的独立记录不一致。",
+            related_pairs=compared_pairs,
+            extra={
+                "device_port": port,
+                "one_to_many_classification": "conflict",
+                "conflicting_values": values,
+                "sheet_ids": sorted({pair.sheet_id for pair in compared_pairs}),
+                "cross_page_comparisons": {pair_id: value for pair_id, (_, value) in comparisons.items()},
+            },
+        ))
+    return issues
+
+
 def _run_cross_page_conflict(context: RuleContext) -> list[Issue]:
-    issues: list[Issue] = []
     strip_links = _superworks_strip_link_index(context.pairs)
+    issues = _part_marker_cross_page_conflicts(context, strip_links)
+    issues.extend(_drawn_connector_cross_page_conflicts(context))
+    schematic_pins = _schematic_device_pin_index(context.pairs)
     scoped_pairs=defaultdict(list)
     for pair in _high_confidence_pairs(context):
         if pair.pair_kind=="table_mapping" and _is_superworks_pair(pair):
             mapping=_table_mapping_evidence(pair)
-            key=(pair.left_value,"superworks_strip_slot",mapping.get("sw_side"),mapping.get("sw_branch"))
+            key=(audit_endpoint_value(pair, "left"),"superworks_strip_slot",mapping.get("sw_side"),mapping.get("sw_branch"))
         else:
-            key=(pair.left_value,"logical_endpoint")
+            key=(audit_endpoint_value(pair, "left"),"logical_endpoint")
         scoped_pairs[key].append(pair)
     for key,linked_pairs in scoped_pairs.items():
         left_value=key[0]
         # F3/F4: a same-row short/series span (range endpoint or bridge) is not
         # an independent connection, so it cannot create a cross-page conflict.
-        rights={pair.right_value for pair in linked_pairs
-                if pair.right_value and not _is_terminal_strip_bridge_claim(pair)}
+        comparison_values = {}
+        pin_witnesses = {}
+        for pair in linked_pairs:
+            if not pair.right_value or _is_terminal_strip_bridge_claim(pair):
+                continue
+            value = audit_endpoint_value(pair, "right")
+            pins = schematic_pins.get(_schematic_port_anchor(pair), {})
+            if len(pins) == 1:
+                (value, _), witness = next(iter(pins.items()))
+                pin_witnesses[pair.pair_id] = witness
+            comparison_values[pair.pair_id] = value
+        rights = set(comparison_values.values())
         sheet_ids = {pair.sheet_id for pair in linked_pairs}
         if len(rights) > 1 and len(sheet_ids) > 1:
             first = linked_pairs[0]
@@ -992,14 +1277,10 @@ def _run_cross_page_conflict(context: RuleContext) -> list[Issue]:
                 continue
             if _is_page_local_numeric_three_column_group(linked_pairs, left_value):
                 continue
-            if _is_authoritative_cross_view_group(linked_pairs, shared_value=left_value, shared_side="left"):
-                # One connection described once per view (schematic, terminal
-                # strip, component/backplate diagram) is not a cross-page
-                # contradiction.
+            complete_backplates = all(is_backplate_pair(pair) and global_identity_eligible(pair) for pair in linked_pairs)
+            if not complete_backplates and _are_backplate_pairs_in_distinct_explicit_scopes(linked_pairs):
                 continue
-            if _are_backplate_pairs_in_distinct_explicit_scopes(linked_pairs):
-                continue
-            if _is_backplate_virtual_table_scope_review(linked_pairs):
+            if not complete_backplates and _is_backplate_virtual_table_scope_review(linked_pairs):
                 table_mappings = [_table_mapping_evidence(pair) for pair in linked_pairs]
                 issues.append(
                     context.issue_factory.build(
@@ -1038,6 +1319,30 @@ def _run_cross_page_conflict(context: RuleContext) -> list[Issue]:
                     )
                 )
                 continue
+            unresolved, comparable = _cross_page_endpoint_comparisons(
+                linked_pairs, comparison_values, pin_witnesses,
+            )
+            if unresolved and not comparable:
+                issues.append(
+                    context.issue_factory.build(
+                        "R-CROSS-PAGE-CONFLICT", "review", first,
+                        f"Confirm the cross-page endpoint identity for {left_value}.",
+                        title="跨页对端身份待确认",
+                        explanation="同一元件针脚的原理图对端只有针脚号，接线图给出了带装置标识的对端。需核对导线及针脚归属后确认两页是否指向同一端。",
+                        recommended_action="核对原理图对端装置、物理针脚及接线图标注。",
+                        related_pairs=linked_pairs,
+                        extra={
+                            "conflicting_values": sorted(rights),
+                            "sheet_ids": sorted(sheet_ids),
+                            "one_to_many_classification": "cross_view_endpoint_identity_review",
+                            "unresolved_endpoint_pair_ids": sorted(unresolved),
+                        },
+                    )
+                )
+                continue
+            if unresolved:
+                rights = {comparison_values[pair_id] for pair_id in comparable}
+                first = next(pair for pair in linked_pairs if pair.pair_id in comparable)
             issues.append(
                 context.issue_factory.build(
                     "R-CROSS-PAGE-CONFLICT",
@@ -1052,9 +1357,63 @@ def _run_cross_page_conflict(context: RuleContext) -> list[Issue]:
                         "conflicting_values": sorted(rights),
                         "sheet_ids": sorted(sheet_ids),
                         "one_to_many_classification": "conflict",
+                        **({"unresolved_endpoint_pair_ids": sorted(unresolved)} if unresolved else {}),
+                        **({"endpoint_identity_witnesses": pin_witnesses} if pin_witnesses else {}),
                     },
                 )
             )
+    return issues
+
+
+def _drawn_connector_cross_page_conflicts(context: RuleContext) -> list[Issue]:
+    from dwg_audit.audit.drawn_connector_identity import comparable_drawn_connector_pairs
+
+    by_contact = defaultdict(lambda: defaultdict(list))
+    for pair in comparable_drawn_connector_pairs(context.pairs):
+        sheet = context.sheet_map.get(pair.sheet_id)
+        if sheet is None or sheet.file_id != pair.file_id or not sheet.sheet_no:
+            continue
+        page_no = str(sheet.sheet_no).strip()
+        scope = pair.file_id, pair.sheet_id, page_no.lstrip("0") if page_no.isascii() and page_no.isdecimal() else page_no
+        owner = tuple(pair.evidence["connector_identity"]["device_owner"])
+        wire = pair.evidence["wire_path"]
+        for side, opposite, end in (("left", "right", "start_contact"), ("right", "left", "end_contact")):
+            role = wire[end].get("contact_side")
+            # Only the outer end of a numbered row defines the same physical
+            # radial contact in different views. The circle's other sides
+            # may depict an independent connection on the same pin.
+            if role in {"row_start", "row_end"}:
+                identity = audit_endpoint_value(pair, side)
+                by_contact[owner, identity, role][scope].append((audit_endpoint_value(pair, opposite), pair))
+
+    issues = []
+    for (owner, identity, role), by_page in by_contact.items():
+        if any(len(claims) != 1 for claims in by_page.values()):
+            continue
+        conflicting = {}
+        views = [(scope, claims[0]) for scope, claims in by_page.items()]
+        for index, (scope, (opposite, pair)) in enumerate(views):
+            for other_scope, (other_opposite, other_pair) in views[index + 1:]:
+                if opposite != other_opposite and all(a != b for a, b in zip(scope, other_scope, strict=True)):
+                    conflicting[pair.pair_id] = opposite, pair
+                    conflicting[other_pair.pair_id] = other_opposite, other_pair
+        if conflicting:
+            linked = [pair for _, pair in conflicting.values()]
+            issues.append(context.issue_factory.build(
+                "R-CROSS-PAGE-CONFLICT", "high", linked[0],
+                f"Connector contact {identity} connects to different pins in the device wiring views.",
+                title="插接件内部接线跨页冲突",
+                explanation="两张图纸已核对为同一装置，其同一排端针脚的接触位置接到了不同针脚。",
+                recommended_action="核对两张接线图标出的针脚号和对应导线。",
+                related_pairs=linked,
+                extra={"connector_contact": identity, "contact_side": role, "connector_device_owner": list(owner),
+                       "one_to_many_classification": "conflict",
+                       "conflicting_values": sorted({value for value, _ in conflicting.values()}),
+                       "connector_witnesses": {pair.pair_id: {
+                           "connector_identity": pair.evidence["connector_identity"],
+                           "wire_path": pair.evidence["wire_path"],
+                       } for pair in linked}},
+            ))
     return issues
 
 
@@ -1321,7 +1680,7 @@ def _run_table_mapping_source_conflict(context: RuleContext) -> list[Issue]:
             # A same-row short or series bridge is never an ordinary terminal
             # mapping, so it cannot be compared against the strip declaration.
             continue
-        grouped[pair.left_value][source_kind].append(pair)
+        grouped[audit_endpoint_value(pair, "left")][source_kind].append(pair)
 
     issues: list[Issue] = []
     for left_value, source_pairs in grouped.items():
@@ -1395,6 +1754,8 @@ def _run_table_mapping_source_conflict(context: RuleContext) -> list[Issue]:
 
 
 def _run_one_to_many(context: RuleContext) -> list[Issue]:
+    from dwg_audit.audit.native_branches import is_verified_native_branch
+
     issues: list[Issue] = []
     graph, left_to_pairs, _ = _graph_maps(_high_confidence_pairs(context))
     branch_allowlist = _one_to_many_branch_left_values(context.config)
@@ -1408,7 +1769,7 @@ def _run_one_to_many(context: RuleContext) -> list[Issue]:
             continue
 
         first = linked_pairs[0]
-        if _is_authoritative_structured_cardinality_group(linked_pairs):
+        if is_verified_native_branch(linked_pairs) or _is_authoritative_structured_cardinality_group(linked_pairs):
             # A complete backplate table row is already a machine-extracted
             # structured fact. Repeated scoped rows may intentionally fan out;
             # graph-shape rules must not reinterpret that evidence as an
@@ -1577,12 +1938,36 @@ def _is_many_to_one_structured_exemption(
     linked_pairs: list[Pair],
     context: RuleContext,
     right_value: str,
+    schematic_failures: dict[str, dict],
 ) -> bool:
     """Structured exemptions that turn one shared right endpoint into a legal junction.
 
     The sequence is shared by the full group and by its non-bridge subgroup (G6);
     it only ever removes findings, never adds one.
     """
+    from dwg_audit.audit.native_branches import _endpoint_key, is_verified_native_reciprocal_branch
+
+    def schematic_net(pair, expected):
+        if context.native_branch_nets is None:
+            return None
+        decision = context.native_branch_nets.compare(
+            pair, expected, context.pairs, key=_endpoint_key, range_members=_terminal_range_members,
+        )
+        if decision is None:
+            return None
+        if decision["reason"] is None:
+            return True
+        schematic_failures[decision["record_id"]] = decision
+        return False
+
+    if is_verified_native_reciprocal_branch(
+        linked_pairs, context.pairs, right_value,
+        authoritative_table=_is_authoritative_table_mapping_group,
+        schematic_net=schematic_net,
+    ):
+        return True
+    if schematic_failures:
+        return False
     if is_cross_view_terminal_series_chain(linked_pairs):
         # Producer-owned series junction (wire -> terminal -> component
         # port); the chain auditor owns this group and records it in
@@ -1621,12 +2006,37 @@ def _is_many_to_one_structured_exemption(
     return _is_distinct_xjdz_instance_pin_group(linked_pairs)
 
 
+def _attach_native_branch_failures(issue: Issue, failures: dict[str, dict], context: RuleContext) -> None:
+    if not failures:
+        return
+    issue.evidence["native_branch_net_failures"] = list(failures.values())
+    issue.explanation += "原理图的多端接线记录与实画连通或核验后的去向不一致。"
+    issue.recommended_action = (issue.recommended_action or "") + "查看原理图标出的端口与导线接点。"
+    for failure in failures.values():
+        sheet_id = failure["sheet_id"]
+        sheet = context.sheet_map.get(sheet_id)
+        if sheet_id not in issue.sheet_ids:
+            issue.sheet_ids.append(sheet_id)
+        for port in failure["problem_ports"]:
+            issue.evidence_refs.append({
+                "kind": "native_resolution", "sheet_id": sheet_id, "file_id": failure["file_id"],
+                "filename": sheet.filename if sheet else None, "sheet_no": sheet.sheet_no if sheet else None,
+                "sheet_title": sheet.sheet_title if sheet else None, "sheet_order": sheet.sheet_order if sheet else None,
+                "left": {"value": port["endpoint_identity"], "ports": [{
+                    "port_id": port["record_id"], "endpoint_identity": port["endpoint_identity"],
+                    "start": [port["start_x"], port["start_y"]], "end": [port["end_x"], port["end_y"]],
+                }]},
+            })
+    issue.sheet_ids.sort()
+
+
 def _run_many_to_one(context: RuleContext) -> list[Issue]:
     issues: list[Issue] = []
     high_confidence_pairs = _high_confidence_pairs(context)
     graph, _, right_to_pairs = _graph_maps(high_confidence_pairs)
     row_index = _terminal_row_side_index(high_confidence_pairs)
     pin_index = _pin_alias_index(context.pairs)
+    failures_by_endpoint: dict[str, dict[str, dict]] = {}
     for right_value, lefts in graph.right_to_lefts.items():
         linked_pairs = right_to_pairs[right_value]
         if len(lefts) > 1:
@@ -1672,15 +2082,17 @@ def _run_many_to_one(context: RuleContext) -> list[Issue]:
                 row_index,
             ):
                 continue
-            if _is_many_to_one_structured_exemption(linked_pairs, context, right_value):
+            schematic_failures = failures_by_endpoint.setdefault(right_value, {})
+            if _is_many_to_one_structured_exemption(linked_pairs, context, right_value, schematic_failures):
                 continue
             # G6: bridge claims are not independent connections; when the full
             # group has no structured exemption, judge the non-bridge subgroup
             # with the same sequence (only ever adds exemptions).
             non_bridge_pairs = [pair for pair in linked_pairs if not _is_terminal_strip_bridge_claim(pair)]
             if (
-                2 <= len(non_bridge_pairs) < len(linked_pairs)
-                and _is_many_to_one_structured_exemption(non_bridge_pairs, context, right_value)
+                not schematic_failures
+                and 2 <= len(non_bridge_pairs) < len(linked_pairs)
+                and _is_many_to_one_structured_exemption(non_bridge_pairs, context, right_value, schematic_failures)
             ):
                 continue
             # G-1: a shared public-ground network endpoint (GND) is one common-ground net
@@ -1815,6 +2227,8 @@ def _run_many_to_one(context: RuleContext) -> list[Issue]:
                     extra={"conflicting_values": sorted(lefts)},
                 )
             )
+    for issue in issues:
+        _attach_native_branch_failures(issue, failures_by_endpoint.get(issue.right_value, {}), context)
     return issues
 
 
@@ -1848,7 +2262,7 @@ def _run_missing_reciprocal(context: RuleContext) -> list[Issue]:
             continue
         if not pair.left_value or not pair.right_value:
             continue
-        if (pair.right_value, pair.left_value) not in graph.pair_lookup:
+        if (audit_endpoint_value(pair, "right"), audit_endpoint_value(pair, "left")) not in graph.pair_lookup:
             issues.append(
                 context.issue_factory.build(
                     "R-MISSING-RECIPROCAL",
@@ -1867,7 +2281,7 @@ def _run_duplicate_pair(context: RuleContext) -> list[Issue]:
     graph, _, _ = _graph_maps(_high_confidence_pairs(context))
     ordered_pairs = defaultdict(list)
     for pair in _high_confidence_pairs(context):
-        ordered_pairs[(pair.left_value, pair.right_value)].append(pair)
+        ordered_pairs[(audit_endpoint_value(pair, "left"), audit_endpoint_value(pair, "right"))].append(pair)
     for key, occurrences in graph.ordered_pair_counts.items():
         if occurrences > 1:
             linked_pairs = ordered_pairs[key]
@@ -1993,6 +2407,8 @@ def _is_native_finite_number(value: object) -> bool:
 
 
 def _high_confidence_source_eligible(pair: Pair) -> bool:
+    if not global_identity_eligible(pair):
+        return False
     if (pair.evidence or {}).get("recognition_state") in {"INCOMPLETE", "AMBIGUOUS", "CONFIRMED_CONFLICT", "ENGINE_FAILURE", "EXCLUDED"}:
         return False
     if (pair.evidence or {}).get("source")=="superworks":
@@ -2317,67 +2733,41 @@ def _is_authoritative_inline_component_cross_diagram_correspondence(
 
     if len(linked_pairs) != 2 or len({str(pair.sheet_id or "") for pair in linked_pairs}) != 2:
         return False
-    modes: set[str] = set()
-    endpoint_keys: set[str] = set()
-    logical_endpoints: set[str] = set()
-    for pair in linked_pairs:
-        if pair.pair_kind != "component_mapping" or pair.status != "pass":
-            return False
-        if float(pair.confidence or 0.0) < 0.95:
-            return False
-        evidence = pair.evidence or {}
-        if evidence.get("source") != "component_mapping":
-            return False
-        if evidence.get("component_submode") != "inline_two_port_component":
-            return False
-        mode = str(evidence.get("mapping_mode") or "")
-        if mode not in {"schematic_inline_two_port", "accessory_backplate_inline_two_port"}:
-            return False
-        if evidence.get("electrical_union_eligible") is not False:
-            return False
-        if evidence.get("internal_connectivity_inferred") is not False:
-            return False
-        body = str(evidence.get("component_body") or "")
-        port = str(evidence.get("component_port") or "")
-        logical_endpoint = str(evidence.get("logical_endpoint") or "")
-        if not body or not port or logical_endpoint != f"{body}-{port}":
-            return False
-        if logical_endpoint != str(pair.left_value or ""):
-            return False
-        if str(evidence.get("external_endpoint") or "") != str(pair.right_value or ""):
-            return False
-        if not all(
-            evidence.get(key)
-            for key in (
-                "component_body_text_id",
-                "component_port_text_id",
-                "component_block_handle",
-                "external_endpoint_text_id",
-            )
-        ):
-            return False
-        endpoint_key = _inline_component_correspondence_endpoint_key(pair, mode)
-        if endpoint_key is None:
-            return False
-        modes.add(mode)
-        logical_endpoints.add(logical_endpoint.upper())
-        endpoint_keys.add(endpoint_key)
     return (
-        modes == {"schematic_inline_two_port", "accessory_backplate_inline_two_port"}
-        and len(logical_endpoints) == 1
-        and len(endpoint_keys) == 1
+        {_legacy_inline_component_view(pair) for pair in linked_pairs}
+        == {"schematic_inline_two_port", "accessory_backplate_inline_two_port"}
+        and len({str(pair.left_value).upper() for pair in linked_pairs}) == 1
+        and len({str(pair.right_value).strip().upper() for pair in linked_pairs}) == 1
     )
 
 
-def _inline_component_correspondence_endpoint_key(pair: Pair, mapping_mode: str) -> str | None:
-    value = str(pair.right_value or "").strip().upper()
-    if not value:
+def _legacy_inline_component_view(pair: Pair) -> str | None:
+    evidence = pair.evidence or {}
+    mode = str(evidence.get("mapping_mode") or "")
+    body = evidence.get("component_body")
+    port = evidence.get("component_port")
+    if (
+        pair.pair_kind != "component_mapping"
+        or pair.status != "pass"
+        or not _is_native_finite_number(pair.confidence)
+        or pair.confidence < 0.95
+        or evidence.get("source") != "component_mapping"
+        or evidence.get("component_submode") != "inline_two_port_component"
+        or mode not in {"schematic_inline_two_port", "accessory_backplate_inline_two_port"}
+        or evidence.get("electrical_union_eligible") is not False
+        or evidence.get("internal_connectivity_inferred") is not False
+        or not body or not port
+        or evidence.get("logical_endpoint") != f"{body}-{port}"
+        or evidence.get("logical_endpoint") != pair.left_value
+        or not pair.right_value
+        or evidence.get("external_endpoint") != pair.right_value
+        or not all(evidence.get(key) for key in (
+            "component_body_text_id", "component_port_text_id",
+            "component_block_handle", "external_endpoint_text_id",
+        ))
+    ):
         return None
-    if mapping_mode == "accessory_backplate_inline_two_port":
-        match = re.fullmatch(r"\d+N(\d{3,})", value)
-        if match:
-            return match.group(1)
-    return value
+    return mode
 
 
 def _is_authoritative_schematic_kk_component_duplicate(linked_pairs: list[Pair]) -> bool:
@@ -4207,12 +4597,12 @@ def _extract_title_block_page_no(sheet: SheetRecord) -> str | None:
 def _graph_maps(
     pairs: list[Pair],
 ) -> tuple[PairGraphSummary, dict[str, list[Pair]], dict[str, list[Pair]]]:
-    summary = build_pair_graph(pairs)
+    summary = build_pair_graph(pairs, endpoint_value=audit_endpoint_value)
     left_to_pairs = defaultdict(list)
     right_to_pairs = defaultdict(list)
     for pair in pairs:
-        left_to_pairs[pair.left_value].append(pair)
-        right_to_pairs[pair.right_value].append(pair)
+        left_to_pairs[audit_endpoint_value(pair, "left")].append(pair)
+        right_to_pairs[audit_endpoint_value(pair, "right")].append(pair)
     return summary, left_to_pairs, right_to_pairs
 
 
@@ -4715,7 +5105,10 @@ def _table_endpoint_column_side(roles: dict) -> str | None:
 def _superworks_structured_source_kind(pair: Pair) -> str | None:
     evidence=pair.evidence or {}
     sw=evidence.get("superworks") or {}
-    if evidence.get("source")!="superworks" or sw.get("source")!="superworks":
+    if sw.get("source")!="superworks":
+        return None
+    if (evidence.get("source")!="superworks"
+            and evidence.get("component_submode")!="superworks_connect_line_port"):
         return None
     if evidence.get("sw_conflicts") or pair.status!="pass" or not _is_native_finite_number(pair.confidence) or pair.confidence<0.95:
         return None
@@ -4748,7 +5141,9 @@ def _superworks_structured_source_kind(pair: Pair) -> str | None:
             and evidence.get("external_endpoint_text_id")==pair.right_text_id
             and evidence.get("component_body") and evidence.get("component_block_name")
             and evidence.get("component_body_text_id") and evidence.get("component_port")
-            and (evidence.get("component_port_text_id") or sw.get("corroborating_strip_text_ids"))
+            and native_pin_is_verified(pair)
+            and (evidence.get("component_port_text_id") or sw.get("corroborating_strip_text_ids")
+                 or sw.get("port_resolution_method") or evidence.get("physical_identity_binding"))
             and sw.get("part_id") and sw.get("instance_path") and sw.get("symbol_handle")
             and sw.get("port_id") and sw.get("label_handle") and sw.get("connection_handle")
             and sw.get("connect_line_handle") and sw.get("connect_line_geometry_unique") is True):

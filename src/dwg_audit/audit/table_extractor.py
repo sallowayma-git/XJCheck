@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 import math
 import re
 from statistics import median
@@ -34,6 +34,8 @@ from dwg_audit.domain.models import dxf_text_visibility
 from dwg_audit.domain.models import is_dxf_visible_text
 from dwg_audit.domain.models import is_invisible_text
 from dwg_audit.audit.table_structure import build_table_structure_profiles
+from dwg_audit.audit.backplate_geometry import panel_for_header, panel_rectangles, text_in_panel
+from dwg_audit.audit.terminal_identity import backplate_identity, virtual_owner
 from dwg_audit.utils.ids import IdFactory
 
 
@@ -54,7 +56,7 @@ _TERMINAL_DEVICE_PORT_PATTERN = re.compile(
     r"^(?=.*[A-Za-z])(?=.*(?:[0-9]|-[A-Za-z]))[A-Za-z0-9']+(?:-[A-Za-z0-9']+)*$",
     re.IGNORECASE,
 )
-_BACKPLATE_HEADER_PATTERN = re.compile(r"^[A-Za-z]{2,}[0-9]+[A-Za-z]?(?:[（(].*[）)])?$")
+_BACKPLATE_HEADER_PATTERN = re.compile(r"^[A-Za-z]{2,}-?[0-9]+[A-Za-z]?(?:[（(].*[）)])?$")
 _BACKPLATE_ENDPOINT_PATTERN = re.compile(
     r"^(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$",
     re.IGNORECASE,
@@ -203,7 +205,7 @@ def extract_table_pairs(
             continue
 
         if sheet.sheet_category == "背板接线图":
-            mappings = _build_backplate_virtual_mappings(sheet_texts, sheet)
+            mappings = _build_backplate_virtual_mappings(sheet_texts, sheet, sheet_lines)
             if mappings:
                 for mapping in mappings:
                     table_pairs.extend(_build_table_pairs(mapping, sheet, pair_ids))
@@ -1479,6 +1481,18 @@ def _build_header_semantic_pairs(
     logical_endpoint = mapping.get("logical_endpoint")
     if not logical_endpoint:
         return []
+    if mapping.get("mapping_mode") == "backplate_virtual_table" and mapping.get("right_values"):
+        # Each connection retains its original cell text and physical row anchor.
+        return [
+            pair
+            for value in mapping["right_values"]
+            for pair in _build_header_semantic_pairs(
+                {**mapping, "right_value": value, "right_values": None,
+                 "right_endpoint_group": mapping["right_values"]},
+                sheet,
+                pair_ids,
+            )
+        ]
 
     pairs: list[Pair] = []
     for side_key, side_label in (("left_value", "left_endpoint"), ("right_value", "right_endpoint")):
@@ -1538,6 +1552,8 @@ def _build_header_semantic_pairs(
                 pair_kind="table_mapping",
             )
         )
+        if mapping.get("mapping_mode") == "backplate_virtual_table":
+            pairs[-1].evidence["terminal_identity"] = backplate_identity(pairs[-1])
     return pairs
 
 
@@ -1557,8 +1573,43 @@ def _table_pair_rationale(mapping: dict[str, Any]) -> str:
 def _build_backplate_virtual_mappings(
     texts: list[TextItem],
     sheet: SheetRecord,
+    lines: list[LineEntity] = (),
 ) -> list[dict[str, Any]]:
     """Build mappings from backplate INSERT virtual rows to external terminal texts."""
+    rectangles = panel_rectangles(lines)
+    mappings = _build_backplate_virtual_single_cell_mappings(texts, sheet, rectangles=rectangles)
+    comma_cells = {
+        text.text_id: values for text in texts
+        if not text.source_block_name and _text_in_audit_area(text, sheet)
+        if (values := _backplate_endpoint_group(text.normalized_text))
+    }
+    if not comma_cells:
+        return mappings
+
+    # Keep the scalar extraction's choices. A comma cell may contribute only
+    # when the same row geometry maps it to a previously unmapped physical pin.
+    used_pins = {mapping["middle_text_id"] for mapping in mappings}
+    used_endpoints = {mapping["right_text_id"] for mapping in mappings}
+    texts_by_id = {text.text_id: text for text in texts}
+    for mapping in _build_backplate_virtual_single_cell_mappings(texts, sheet, comma_cells, rectangles=rectangles):
+        text_id = mapping["right_text_id"]
+        if text_id in used_endpoints or mapping["middle_text_id"] in used_pins:
+            continue
+        if text_id in comma_cells:
+            mapping.update(right_values=comma_cells[text_id], right_endpoint_raw=texts_by_id[text_id].normalized_text)
+        mappings.append(mapping)
+        used_pins.add(mapping["middle_text_id"])
+        used_endpoints.add(text_id)
+    return mappings
+
+
+def _build_backplate_virtual_single_cell_mappings(
+    texts: list[TextItem],
+    sheet: SheetRecord,
+    comma_cells: dict[str, list[str]] | None = None,
+    *,
+    rectangles=None,
+) -> list[dict[str, Any]]:
     audit_texts = [text for text in texts if _text_in_audit_area(text, sheet)]
     virtual_texts = [text for text in audit_texts if text.source_block_name]
     if not virtual_texts:
@@ -1572,11 +1623,13 @@ def _build_backplate_virtual_mappings(
         text
         for text in free_texts
         if _looks_like_backplate_endpoint(_normalize_backplate_endpoint(text.normalized_text))
+        or text.text_id in (comma_cells or {})
     ]
     if not rows or not endpoints:
         return []
 
-    plugin_slots = _collect_backplate_plugin_slots(virtual_texts)
+    rectangles = rectangles or {}
+    plugin_slots = _collect_backplate_plugin_slots(virtual_texts, rectangles)
     _annotate_plugin_bay_bounds(plugin_slots)
     mappings: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str]] = set()
@@ -1607,8 +1660,11 @@ def _build_backplate_virtual_mappings(
         return mappings
 
     headers_by_prefix: dict[str, list[TextItem]] = defaultdict(list)
-    numbered_model_slots = {header.text_id: _backplate_numbered_model_slot(header, virtual_texts)
+    numbered_model_slots = {header.text_id: _backplate_numbered_model_slot(
+                                header, virtual_texts, panel_for_header(header, rectangles))
                             for header in headers}
+    slot_text_ids = {slot.get("slot_text_id") for slot in
+                     [*plugin_slots, *[slot for slot in numbered_model_slots.values() if slot]]}
     for header in headers:
         prefix = _normalize_backplate_header_prefix(header.normalized_text)
         if prefix:
@@ -1623,6 +1679,7 @@ def _build_backplate_virtual_mappings(
         header_prefix = _normalize_backplate_header_prefix(header.normalized_text)
         if not header_prefix:
             continue
+        panel = panel_for_header(header, rectangles)
         # Skip signal-name headers already covered as pin-grid bays (e.g. BI1 when
         # collected as plugin slot 2). Prefer instance/header form only when the bay
         # was not fully mapped by the composite pin lattice.
@@ -1633,13 +1690,14 @@ def _build_backplate_virtual_mappings(
             and 0.0 < header.insert_y - row.insert_y <= _BACKPLATE_HEADER_Y_SPAN
             and abs(row.insert_x - header.insert_x) <= _BACKPLATE_HEADER_X_TOL
             and row.text_id not in used_pin_ids
-            and (not numbered_model_slots.get(header.text_id)
-                 or row.handle.partition(":VIRTUAL:")[0] == header.handle.partition(":VIRTUAL:")[0])
+            and row.text_id not in slot_text_ids
+            and virtual_owner(row.handle) is not None
+            and virtual_owner(row.handle) == virtual_owner(header.handle)
+            and (panel is None or text_in_panel(row, panel))
             and not any(
-                numbered_model_slots.get(header.text_id)
-                and numbered_model_slots.get(peer.text_id)
+                (numbered_model_slots.get(peer.text_id) or _is_backplate_model_header(peer.normalized_text))
                 and peer.source_block_name == header.source_block_name
-                and peer.handle.partition(":VIRTUAL:")[0] == header.handle.partition(":VIRTUAL:")[0]
+                and virtual_owner(peer.handle) == virtual_owner(header.handle)
                 and row.insert_y < peer.insert_y < header.insert_y
                 and abs(row.insert_x - peer.insert_x) <= _BACKPLATE_HEADER_X_TOL
                 for peer in headers
@@ -1650,6 +1708,7 @@ def _build_backplate_virtual_mappings(
         multi_bay_headers = headers_by_prefix.get(header_prefix) or [header]
         use_column_key = len(multi_bay_headers) > 1
         header_mappings: list[dict[str, Any]] = []
+        pin_counts = Counter(int(row.normalized_text) for row in header_rows)
         header_seen: set[tuple[str, str, str, str]] = set()
         header_endpoint_ids: set[str] = set()
         header_pin_ids: set[str] = set()
@@ -1682,7 +1741,9 @@ def _build_backplate_virtual_mappings(
             )
             # Only attach a plugin bay when the pin actually sits inside that bay —
             # distant CPU/Power fallbacks must not rewrite BI1-1 into 1-21n601.
-            plugin = _nearest_plugin_slot(row.insert_x, row.insert_y, plugin_slots)
+            plugin = _nearest_plugin_slot(row.insert_x, row.insert_y,
+                [slot for slot in plugin_slots if slot.get("owner") == virtual_owner(row.handle)
+                 and (slot["panel"] is None or slot["panel"] == panel)])
             if plugin is not None and not _point_in_plugin_bay(row.insert_x, row.insert_y, plugin):
                 plugin = None
             numbered_model_slot = numbered_model_slots.get(header.text_id)
@@ -1719,11 +1780,14 @@ def _build_backplate_virtual_mappings(
                     "header_prefix": header_prefix,
                     "raw_header_text": header.normalized_text,
                     "header_text_id": header.text_id,
+                    "header_handle": header.handle,
                     "header_coord": [header.insert_x, header.insert_y],
                     "row_number": row_number,
                     "raw_row_number": row.normalized_text,
                     "middle_value": row.normalized_text,
                     "middle_text_id": row.text_id,
+                    "middle_handle": row.handle,
+                    "middle_height": row.height,
                     "middle_coord": [row.insert_x, row.insert_y],
                     "logical_endpoint": logical_endpoint,
                     "left_value": None,
@@ -1732,13 +1796,16 @@ def _build_backplate_virtual_mappings(
                     "right_text_id": endpoint.text_id,
                     "left_coord": None,
                     "right_coord": [endpoint.insert_x, endpoint.insert_y],
-                    "row_number_sequence_valid": True,
+                    "row_number_sequence_valid": pin_counts[row_number] == 1,
+                    "pin_number_unique_in_section": pin_counts[row_number] == 1,
                     "semantic_notes": _nearby_backplate_notes(row, virtual_texts),
                     "composite_device_instance": device_instance,
                     "plugin_slot": plugin.get("slot") if plugin else None,
                     "plugin_title": plugin.get("title") if plugin else None,
                     "plugin_slot_text_id": plugin.get("slot_text_id") if plugin else None,
+                    "plugin_slot_handle": plugin.get("slot_handle") if plugin else None,
                     "plugin_slot_authority": plugin.get("authority") if plugin else None,
+                    "panel_handle": panel[0] if panel else None,
                     "column_key": column_key,
                     "column_roles": {
                         "left": "virtual_row_number",
@@ -1933,69 +2000,75 @@ def _is_plugin_bay_number(raw: str) -> bool:
 
 
 def _backplate_numbered_model_slot(
-    header: TextItem, virtual_texts: list[TextItem],
+    header: TextItem, virtual_texts: list[TextItem], panel=None,
 ) -> dict[str, Any] | None:
     """A numbered model header declares a bay identity independent of page order.
 
     Repeated plugin model names are not instance identifiers. Accept only a
-    unique same-owner, same-row slot immediately to the left of a CH model
-    header; otherwise retain the existing unresolved template scope.
+    unique same-owner, same-row slot immediately to the left of a model
+    header. Layer names are presentation attributes, not identity evidence.
     """
-    owner, separator, _ = header.handle.partition(":VIRTUAL:")
-    if str(header.layer).upper() != "CH" or not header.source_block_name or not separator or not owner:
+    owner = virtual_owner(header.handle)
+    if (not _is_backplate_model_header(header.normalized_text) or not header.source_block_name
+            or not owner or not _device_selector_text_allowed(header)):
         return None
     candidates = [text for text in virtual_texts
                   if text.source_block_name == header.source_block_name
-                  and text.handle.startswith(f"{owner}:VIRTUAL:")
-                  and str(text.layer).upper() == "0"
+                  and virtual_owner(text.handle) == owner
+                  and _device_selector_text_allowed(text)
                   and re.fullmatch(r"[1-9]\d?", str(text.normalized_text).strip())
                   and abs(text.insert_y - header.insert_y) <= min(text.height, header.height) * 0.15
-                  and 0 < header.insert_x - text.insert_x <= 8 * header.height]
+                  and 0 < header.insert_x - text.insert_x <= 8 * header.height
+                  and (panel is None or text_in_panel(text, panel))]
     if len(candidates) != 1:
         return None
     slot = candidates[0]
     return {"slot": int(slot.normalized_text), "title": header.normalized_text,
             "title_text_id": header.text_id, "slot_text_id": slot.text_id,
+            "slot_handle": slot.handle, "owner": owner,
             "authority": "same_row_model_and_slot"}
 
 
-def _collect_backplate_plugin_slots(virtual_texts: list[TextItem]) -> list[dict[str, Any]]:
+def _is_backplate_model_header(value: str | None) -> bool:
+    prefix = _normalize_backplate_header_prefix(value)
+    return bool(prefix and re.fullmatch(r"[A-Za-z]{2,}-?\d{3,}[A-Za-z]?", prefix))
+
+
+def _collect_backplate_plugin_slots(virtual_texts: list[TextItem], rectangles=None) -> list[dict[str, Any]]:
     """Locate plugin bay labels (Power/BI1/开入插件) and bay numbers above pin columns."""
     titles = [
         text
         for text in virtual_texts
         if text.normalized_text and _looks_like_plugin_bay_title(text.normalized_text)
+        and _device_selector_text_allowed(text)
     ]
     slots: list[dict[str, Any]] = []
-    seen_slot_keys: set[tuple[int | None, str, float, float]] = set()
+    seen_slot_keys: set[tuple] = set()
     for title in titles:
-        slot_number: int | None = None
-        nearest_num: TextItem | None = None
-        best_dx = _BACKPLATE_PLUGIN_X_TOL
+        owner = virtual_owner(title.handle)
+        if not owner:
+            continue
+        panel = panel_for_header(title, rectangles or {})
+        candidates = []
         for text in virtual_texts:
-            if text.source_block_name != title.source_block_name:
+            if (text.source_block_name != title.source_block_name
+                    or virtual_owner(text.handle) != owner
+                    or not _device_selector_text_allowed(text)):
                 continue
             raw = str(text.normalized_text or "").strip()
-            if not _is_plugin_bay_number(raw):
+            if (abs(text.insert_y - title.insert_y) > min(text.height, title.height) * 0.15
+                    or not 0 < title.insert_x - text.insert_x <= _BACKPLATE_PLUGIN_X_TOL
+                    or (panel is not None and not text_in_panel(text, panel))):
                 continue
-            # Bay number sits on the same title row (e.g. "1  Power", "2  BI1").
-            if abs(text.insert_y - title.insert_y) > 3.0:
-                continue
-            # Prefer numbers immediately left of the title.
-            if text.insert_x > title.insert_x + 1.0:
-                continue
-            dx = abs(text.insert_x - title.insert_x)
-            if dx > best_dx:
-                continue
-            best_dx = dx
-            nearest_num = text
-            slot_number = int(raw)
-        # Numbered multi-bay tables need a real slot id; unnumbered titles are ignored
-        # so they cannot collapse neighboring bay midlines.
-        if slot_number is None:
+            if _is_plugin_bay_number(raw):
+                candidates.append((int(raw), text, "same_row_bay_and_slot"))
+            elif panel is not None and re.fullmatch(r"[A-Z]", raw):
+                candidates.append((raw, text, "same_row_bay_and_letter_slot"))
+        if len(candidates) != 1:
             continue
-        slot_x = (title.insert_x + nearest_num.insert_x) / 2.0 if nearest_num is not None else title.insert_x
-        slot_key = (slot_number, str(title.normalized_text).strip(), round(slot_x, 1), round(title.insert_y, 1))
+        slot_number, nearest_num, authority = candidates[0]
+        slot_x = (title.insert_x + nearest_num.insert_x) / 2.0
+        slot_key = (owner, slot_number, str(title.normalized_text).strip(), round(slot_x, 1), round(title.insert_y, 1))
         if slot_key in seen_slot_keys:
             continue
         seen_slot_keys.add(slot_key)
@@ -2004,6 +2077,12 @@ def _collect_backplate_plugin_slots(virtual_texts: list[TextItem]) -> list[dict[
                 "slot": slot_number,
                 "title": str(title.normalized_text).strip(),
                 "title_text_id": title.text_id,
+                "title_handle": title.handle,
+                "slot_text_id": nearest_num.text_id,
+                "slot_handle": nearest_num.handle,
+                "owner": owner,
+                "authority": authority,
+                "panel": panel,
                 "x": slot_x,
                 "y": title.insert_y,
                 "source_block_name": title.source_block_name,
@@ -2015,17 +2094,17 @@ def _collect_backplate_plugin_slots(virtual_texts: list[TextItem]) -> list[dict[
 def _annotate_plugin_bay_bounds(plugin_slots: list[dict[str, Any]]) -> None:
     """Set left/right x bounds per plugin row so Power never reaches into BI bays."""
     # Group by y-row first: top Power/BI row and lower CPU/AC row must not squeeze each other.
-    y_groups: dict[float, list[dict[str, Any]]] = defaultdict(list)
+    y_groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
     for slot in plugin_slots:
         if slot.get("slot") is None:
             slot["x_min"] = float(slot["x"]) - _BACKPLATE_BAY_HALF_WIDTH_DEFAULT
             slot["x_max"] = float(slot["x"]) + _BACKPLATE_BAY_HALF_WIDTH_DEFAULT
             continue
-        y_key = round(float(slot["y"]) / 4.0) * 4.0
+        y_key = (slot.get("owner"), round(float(slot["y"]) / 4.0) * 4.0)
         y_groups[y_key].append(slot)
 
     for group in y_groups.values():
-        ordered = sorted(group, key=lambda item: (float(item["x"]), int(item.get("slot") or 0)))
+        ordered = sorted(group, key=lambda item: (float(item["x"]), str(item.get("slot") or "")))
         for index, slot in enumerate(ordered):
             if index == 0:
                 left = float(slot["x"]) - _BACKPLATE_BAY_HALF_WIDTH_DEFAULT
@@ -2069,7 +2148,7 @@ def _nearest_plugin_slot(
     if in_bay:
         return sorted(
             in_bay,
-            key=lambda slot: (abs(float(slot["x"]) - x), abs(float(slot["y"]) - y), slot.get("slot") or 99),
+            key=lambda slot: (abs(float(slot["x"]) - x), abs(float(slot["y"]) - y), str(slot.get("slot") or "")),
         )[0]
 
     candidates = [
@@ -2082,7 +2161,7 @@ def _nearest_plugin_slot(
         return None
     return sorted(
         candidates,
-        key=lambda slot: (abs(float(slot["x"]) - x), abs(float(slot["y"]) - y), slot.get("slot") or 99),
+        key=lambda slot: (abs(float(slot["x"]) - x), abs(float(slot["y"]) - y), str(slot.get("slot") or "")),
     )[0]
 
 
@@ -2155,30 +2234,34 @@ def _build_composite_pin_grid_mappings(
 
     # Assign candidate pins to the nearest numbered plugin bay first so Power/BI
     # dual columns do not steal endpoints from the neighboring bay.
-    pins_by_plugin: dict[str, list[TextItem]] = defaultdict(list)
-    plugin_by_id: dict[str, dict[str, Any]] = {}
+    pins_by_plugin: dict[tuple, list[TextItem]] = defaultdict(list)
+    plugin_by_id: dict[tuple, dict[str, Any]] = {}
+    slot_text_ids = {slot.get("slot_text_id") for slot in plugin_slots}
     for row in rows:
-        if row.text_id in used_pin_ids:
+        if row.text_id in used_pin_ids or row.text_id in slot_text_ids:
             continue
-        plugin = _nearest_plugin_slot(row.insert_x, row.insert_y, pin_grid_slots)
+        plugin = _nearest_plugin_slot(row.insert_x, row.insert_y,
+            [slot for slot in pin_grid_slots if slot.get("owner") == virtual_owner(row.handle)
+             and (slot["panel"] is None or text_in_panel(row, slot["panel"]))])
         if plugin is None or plugin.get("slot") is None:
             continue
         if not _point_in_plugin_bay(row.insert_x, row.insert_y, plugin):
             continue
-        plugin_id = f"{plugin.get('title')}|{plugin.get('slot')}|{plugin.get('x')}"
+        plugin_id = (plugin.get("owner"), plugin.get("title"), plugin.get("slot"), plugin.get("x"), plugin.get("y"))
         plugin_by_id[plugin_id] = plugin
         pins_by_plugin[plugin_id].append(row)
 
     mappings: list[dict[str, Any]] = []
     for plugin_id, plugin_rows in pins_by_plugin.items():
         plugin = plugin_by_id[plugin_id]
+        pin_counts = Counter(int(row.normalized_text) for row in plugin_rows)
         bay_min = float(plugin.get("x_min", plugin["x"] - _BACKPLATE_BAY_HALF_WIDTH_DEFAULT))
         bay_max = float(plugin.get("x_max", plugin["x"] + _BACKPLATE_BAY_HALF_WIDTH_DEFAULT))
         pin_xs = [row.insert_x for row in plugin_rows]
         # Endpoint corridor: pin span padded, but never across bay midlines.
         min_x = max(bay_min, min(pin_xs) - _BACKPLATE_PIN_ENDPOINT_X_TOL)
         max_x = min(bay_max, max(pin_xs) + _BACKPLATE_PIN_ENDPOINT_X_TOL)
-        median_x = sorted(pin_xs)[len(pin_xs) // 2]
+        median_x = (min(pin_xs) + max(pin_xs)) / 2.0
         local_endpoints = [
             endpoint
             for endpoint in endpoints
@@ -2228,11 +2311,14 @@ def _build_composite_pin_grid_mappings(
                     "header_prefix": f"{device_instance}{plugin['slot']}",
                     "raw_header_text": plugin.get("title") or f"plugin-{plugin['slot']}",
                     "header_text_id": plugin.get("title_text_id"),
+                    "header_handle": plugin.get("title_handle"),
                     "header_coord": [plugin["x"], plugin["y"]],
                     "row_number": row_number,
                     "raw_row_number": row.normalized_text,
                     "middle_value": row.normalized_text,
                     "middle_text_id": row.text_id,
+                    "middle_handle": row.handle,
+                    "middle_height": row.height,
                     "middle_coord": [row.insert_x, row.insert_y],
                     "logical_endpoint": logical_endpoint,
                     "left_value": None,
@@ -2241,11 +2327,16 @@ def _build_composite_pin_grid_mappings(
                     "right_text_id": endpoint.text_id,
                     "left_coord": None,
                     "right_coord": [endpoint.insert_x, endpoint.insert_y],
-                    "row_number_sequence_valid": True,
+                    "row_number_sequence_valid": pin_counts[row_number] == 1,
+                    "pin_number_unique_in_section": pin_counts[row_number] == 1,
                     "semantic_notes": _nearby_backplate_notes(row, virtual_texts),
                     "composite_device_instance": device_instance,
                     "plugin_slot": plugin.get("slot"),
                     "plugin_title": plugin.get("title"),
+                    "plugin_slot_text_id": plugin.get("slot_text_id"),
+                    "plugin_slot_handle": plugin.get("slot_handle"),
+                    "plugin_slot_authority": plugin.get("authority"),
+                    "panel_handle": plugin["panel"][0] if plugin["panel"] else None,
                     "column_roles": {
                         "left": "virtual_row_number",
                         "middle": "virtual_row_number",
@@ -2914,6 +3005,17 @@ def _looks_like_backplate_endpoint(value: str | None) -> bool:
     if not value:
         return False
     return bool(_BACKPLATE_ENDPOINT_PATTERN.fullmatch(str(value).strip()))
+
+
+def _backplate_endpoint_group(value: str | None) -> list[str]:
+    tokens = [token.strip() for token in re.split(r"[,，]", value or "")]
+    if (
+        len(tokens) > 1
+        and len({token.casefold() for token in tokens}) == len(tokens)
+        and all(_looks_like_backplate_endpoint(token) for token in tokens)
+    ):
+        return tokens
+    return []
 
 
 def _group_by_sheet(items) -> dict[str, list]:

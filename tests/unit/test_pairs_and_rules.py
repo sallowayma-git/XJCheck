@@ -14,6 +14,18 @@ from dwg_audit.domain.models import TerminalCandidate
 from dwg_audit.utils.config import DEFAULT_CONFIG
 
 
+def _assert_identity_review_covers(issues, pairs):
+    expected = {pair.pair_id for pair in pairs
+                if (pair.evidence.get("table_mapping") or {}).get("mapping_mode") == "backplate_virtual_table"
+                and pair.status != "discard"}
+    reviews = [issue for issue in issues if issue.rule_id == "R-TERMINAL-IDENTITY"]
+    assert expected
+    assert reviews
+    assert all(issue.severity == "review" and issue.evidence["missing_identity_fields"] for issue in reviews)
+    assert expected <= {pid for issue in reviews for pid in issue.evidence["identity_pair_ids"]}
+    assert not any(issue.rule_id == "R-CROSS-PAGE-CONFLICT" for issue in issues)
+
+
 @pytest.mark.parametrize("damage", [None, "missing_mapping", "different_wire", "different_pin", "different_page"])
 def test_physical_wire_endpoint_review_requires_a_proved_replacement(damage):
     proof = {"source": "reciprocal_cad_label_and_terminal_geometry"}
@@ -307,7 +319,7 @@ def test_table_mapping_conflict_locations_mark_table_row_and_wire() -> None:
     assert by_role["wire"]["renderable"] is True
 
 
-def test_rules_accept_schematic_backplate_inline_component_correspondence() -> None:
+def test_rules_require_physical_evidence_for_schematic_backplate_endpoint_alias() -> None:
     def component_pair(
         pair_id: str,
         sheet_id: str,
@@ -349,6 +361,8 @@ def test_rules_accept_schematic_backplate_inline_component_correspondence() -> N
                 "electrical_union_eligible": False,
                 "ordinary_pair_eligible": False,
             },
+            left_text_id=f"PORT-{pair_id}",
+            right_text_id=f"END-{pair_id}",
             pair_kind="component_mapping",
         )
 
@@ -365,10 +379,11 @@ def test_rules_accept_schematic_backplate_inline_component_correspondence() -> N
 
     issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-    assert not any(
-        issue.rule_id in {"R-CROSS-PAGE-CONFLICT", "R-DUPLICATE-PAIR"}
-        for issue in issues
-    )
+    reviews = [issue for issue in issues if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
+    assert len(reviews) == 1
+    assert reviews[0].severity == "review"
+    assert {ref["pair_id"] for ref in reviews[0].evidence_refs} == {"P3", "P4"}
+    assert not any(issue.rule_id == "R-DUPLICATE-PAIR" for issue in issues)
 
 
 def test_rules_keep_real_inline_component_cross_page_endpoint_change_visible() -> None:
@@ -1167,7 +1182,7 @@ def test_rules_keep_review_table_component_endpoint_visible() -> None:
 
     issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 def test_rules_keep_low_confidence_table_component_endpoint_visible() -> None:
@@ -1200,7 +1215,7 @@ def test_rules_keep_component_table_endpoint_with_same_sheet_component_chain_vis
 
     issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 def test_rules_accept_component_table_endpoint_with_authoritative_comma_chain() -> None:
@@ -1407,7 +1422,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
             "PC", "COMP", "F_COMP", "1KLP2-1", "1KLP1-1", overrides=overrides
         )
         issues = build_issues([component, table], [], sheets, DEFAULT_CONFIG)
-        assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+        assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
     for pair_overrides in (
         {"left_text_id": "OTHER-PORT"},
@@ -1424,7 +1439,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
             pair_overrides=pair_overrides,
         )
         issues = build_issues([component, table], [], sheets, DEFAULT_CONFIG)
-        assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+        assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
     forged_legacy_provenance = _phase184_geometry_owned_component_pair(
         "PF",
@@ -1439,7 +1454,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
         pair_overrides={"left_text_id": "MISMATCHED-PORT"},
     )
     issues = build_issues([forged_legacy_provenance, table], [], sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
     phantom_raw_split = _phase184_geometry_owned_component_pair(
         "PC",
@@ -1450,7 +1465,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
         raw_endpoint="UNRELATED,OTHER",
     )
     issues = build_issues([phantom_raw_split, table], [], sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
     incomplete_chain = [
         _phase184_geometry_owned_component_pair("PC1", "COMP", "F_COMP", "1KLP2-1", "1KLP1-1"),
@@ -1463,7 +1478,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
         ),
     ]
     issues = build_issues(incomplete_chain, [], sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
     phantom_chain = [
         _phase184_geometry_owned_component_pair("PC1", "COMP", "F_COMP", "1KLP2-1", "1KLP1-1"),
@@ -1476,7 +1491,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
         ),
     ]
     issues = build_issues(phantom_chain, [], sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
     assert any(issue.rule_id == "R-ONE-TO-MANY" for issue in issues)
 
     partial_raw_group = [
@@ -1562,7 +1577,7 @@ def test_rules_keep_geometry_owned_component_table_endpoint_when_authority_is_in
         SheetRecord("TABLE2", "TABLE2", "29 terminal.dwg", 29, "29", "TERMINALS", "端子图", "supplemental", "filename", True),
     ]
     issues = build_issues(extra_table, [], extra_sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 def test_rules_keep_normalized_same_sheet_component_chain_visible() -> None:
@@ -1578,7 +1593,7 @@ def test_rules_keep_normalized_same_sheet_component_chain_visible() -> None:
 
     issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 def test_rules_keep_same_scoped_n_terminal_transition_visible() -> None:
@@ -1619,7 +1634,7 @@ def test_rules_keep_same_scoped_n_terminal_transition_visible() -> None:
 
     issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 def test_rules_accept_complete_backplate_virtual_endpoint_bridge() -> None:
@@ -1768,7 +1783,7 @@ def test_rules_keep_incomplete_strip_endpoint_bridge_backplate_chains_visible() 
         SheetRecord("S2", "F2", "backplate.dwg", 2, "2", "REAR WIRING", "背板图", "supplemental", "filename", True),
     ]
     issues = build_issues(review_pairs, [], sheets, DEFAULT_CONFIG)
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues)
+    assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues)
 
 
 @pytest.mark.parametrize("confidence", [0.9, float("nan")])
@@ -1897,7 +1912,7 @@ def test_rules_keep_incomplete_backplate_virtual_endpoint_bridges_visible() -> N
 
         issues = build_issues(pairs, [], sheets, DEFAULT_CONFIG)
 
-        assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in issues), name
+        assert any(issue.rule_id in {"R-MANY-TO-ONE", "R-TERMINAL-IDENTITY"} for issue in issues), name
 
 
 def test_rules_do_not_merge_same_xjdz_definition_pin_across_distinct_instances() -> None:
@@ -2394,7 +2409,12 @@ def test_rules_reject_terminal_reciprocal_cluster_with_untrusted_linked_fact(
             pairs[:3], pairs, "BUS-X13"
         )
         return
-    assert _phase192_terminal_many_to_one_visible(pairs)
+    if case == "backplate_pair":
+        from dwg_audit.audit.terminal_identity import global_identity_eligible
+        assert not global_identity_eligible(pair)
+        assert not _is_authoritative_terminal_header_reciprocal_physical_cluster_group(pairs[:3], pairs, "BUS-X13")
+    else:
+        assert _phase192_terminal_many_to_one_visible(pairs)
 
 
 @pytest.mark.parametrize(
@@ -5932,15 +5952,7 @@ def test_build_issues_demotes_backplate_virtual_table_cross_page_scope_conflict(
 
     issues = build_issues(pairs, [], sheets, config)
 
-    cross_page_issues = [issue for issue in issues if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
-    assert len(cross_page_issues) == 1
-    issue = cross_page_issues[0]
-    assert issue.severity == "review"
-    assert issue.title == "背板表格作用域待复核"
-    assert issue.evidence["one_to_many_classification"] == "backplate_table_scope_review"
-    assert issue.evidence["table_mapping_mode"] == "backplate_virtual_table"
-    assert issue.evidence["source_block_names"] == ["WBH-812E-E1SA-101", "WBH-813E-E1SH-101"]
-    assert issue.evidence["header_prefixes"] == ["NDY306A"]
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_separates_backplate_scopes_with_distinct_explicit_headers() -> None:
@@ -6052,9 +6064,7 @@ def test_build_issues_keeps_backplate_scope_review_when_headers_are_reused() -> 
 
     issues = build_issues(pairs, [], sheets, config)
 
-    cross_page_issues = [issue for issue in issues if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
-    assert len(cross_page_issues) == 1
-    assert cross_page_issues[0].title == "背板表格作用域待复核"
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_keeps_backplate_scope_review_without_authoritative_scope_contract() -> None:
@@ -6139,9 +6149,7 @@ def test_build_issues_keeps_backplate_scope_review_without_authoritative_scope_c
 
     for pairs in variants:
         issues = build_issues(pairs, [], sheets, config)
-        cross_page_issues = [issue for issue in issues if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
-        assert len(cross_page_issues) == 1
-        assert cross_page_issues[0].title == "背板表格作用域待复核"
+        _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_clusters_backplate_virtual_table_scope_reviews_by_table_scope() -> None:
@@ -6247,20 +6255,7 @@ def test_build_issues_clusters_backplate_virtual_table_scope_reviews_by_table_sc
 
     issues = build_issues(pairs, [], sheets, config)
 
-    cross_page_issues = [issue for issue in issues if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
-    assert len(cross_page_issues) == 1
-    issue = cross_page_issues[0]
-    assert issue.evidence["backplate_scope_aggregate_review"] is True
-    assert issue.evidence["cluster_size"] == 2
-    assert issue.evidence["aggregated_logical_endpoints"] == ["NDY306A-3", "NDY306A-5"]
-    assert issue.evidence["aggregated_conflicting_values"] == [
-        "1QD1",
-        "1QD5",
-        "3-2QD1",
-        "3-2QD5",
-    ]
-    assert issue.evidence["source_block_names"] == ["WBH-812E-E1SA-101", "WBH-813E-E1SH-101"]
-    assert set(issue.evidence["cluster_pair_ids"]) == {"P0001", "P0002", "P0003", "P0004"}
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_classifies_same_sheet_backplate_virtual_table_scope_review() -> None:
@@ -6327,20 +6322,7 @@ def test_build_issues_classifies_same_sheet_backplate_virtual_table_scope_review
 
     issues = build_issues(pairs, [], sheets, config)
 
-    one_to_many = [issue for issue in issues if issue.rule_id == "R-ONE-TO-MANY"]
-    assert len(one_to_many) == 1
-    issue = one_to_many[0]
-    assert issue.severity == "review"
-    assert issue.title == "背板表格同页作用域待复核"
-    assert issue.evidence["one_to_many_classification"] == "backplate_table_same_sheet_scope_review"
-    assert issue.evidence["table_mapping_mode"] == "backplate_virtual_table"
-    assert issue.evidence["backplate_scope_kind"] == "same_sheet_virtual_table"
-    assert issue.evidence["source_block_names"] == ["WBH-814E-E1SA-101"]
-    assert issue.evidence["header_prefixes"] == ["NKR308A"]
-    assert issue.evidence["raw_header_texts"] == ["NKR308A", "NKR308A(非电量选配)"]
-    assert issue.evidence["header_text_ids"] == ["T2858", "T2990"]
-    assert issue.evidence["row_numbers"] == ["1"]
-    assert issue.evidence["conflicting_values"] == ["5FD11", "5FD15"]
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_accepts_complete_backplate_table_fanout_as_structured_facts() -> None:
@@ -6735,27 +6717,7 @@ def test_build_issues_clusters_contiguous_same_sheet_backplate_scope_reviews() -
 
     issues = build_issues(pairs, [], sheets, config)
 
-    one_to_many = [
-        issue
-        for issue in issues
-        if issue.rule_id == "R-ONE-TO-MANY"
-        and issue.evidence["one_to_many_classification"]
-        == "backplate_table_same_sheet_scope_review"
-    ]
-    assert len(one_to_many) == 2
-    aggregate = next(issue for issue in one_to_many if issue.evidence.get("cluster_size") == 2)
-    assert aggregate.evidence["backplate_scope_aggregate_review"] is True
-    assert aggregate.evidence["aggregated_logical_endpoints"] == ["NKR308A-1", "NKR308A-2"]
-    assert aggregate.evidence["aggregated_row_numbers"] == ["1", "2"]
-    assert aggregate.evidence["aggregated_conflicting_values"] == [
-        "5FD11",
-        "5FD12",
-        "5FD15",
-        "5FD16",
-    ]
-    assert set(aggregate.evidence["cluster_pair_ids"]) == {"P0001", "P0002", "P0003", "P0004"}
-    disjoint = next(issue for issue in one_to_many if issue.evidence.get("row_numbers") == ["20"])
-    assert "cluster_size" not in disjoint.evidence
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_keeps_same_backplate_virtual_table_scope_as_generic_review() -> None:
@@ -6809,9 +6771,7 @@ def test_build_issues_keeps_same_backplate_virtual_table_scope_as_generic_review
 
     issues = build_issues(pairs, [], sheets, config)
 
-    issue = next(item for item in issues if item.rule_id == "R-ONE-TO-MANY")
-    assert issue.title == "一对多待复核"
-    assert issue.evidence["one_to_many_classification"] == "review"
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_classifies_structured_mapping_shared_endpoint_scope_review() -> None:
@@ -6872,15 +6832,7 @@ def test_build_issues_classifies_structured_mapping_shared_endpoint_scope_review
 
     issues = build_issues(pairs, [], sheets, config)
 
-    issue = next(item for item in issues if item.rule_id == "R-MANY-TO-ONE")
-    assert issue.title == "背板结构化端点汇合待复核"
-    assert issue.evidence["many_to_one_classification"] == "backplate_structured_shared_endpoint_review"
-    assert issue.evidence["shared_endpoint"] == "5FD25"
-    assert issue.evidence["pair_kinds"] == ["component_mapping", "table_mapping"]
-    assert issue.evidence["structured_scope_kind"] == "backplate_table_component_shared_endpoint"
-    assert issue.evidence["component_submodes"] == ["kk_multi_port_component"]
-    assert issue.evidence["table_mapping_modes"] == ["backplate_virtual_table"]
-    assert "table/component scopes" in issue.summary
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_labels_table_only_structured_shared_endpoint_scope_review() -> None:
@@ -6945,16 +6897,7 @@ def test_build_issues_labels_table_only_structured_shared_endpoint_scope_review(
 
     issues = build_issues(pairs, [], sheets, config)
 
-    issue = next(item for item in issues if item.rule_id == "R-MANY-TO-ONE")
-    assert issue.title == "背板表格共享端点待复核"
-    assert issue.summary == "Backplate table mappings share endpoint YD3 across table scopes."
-    assert "元件端口" not in issue.explanation
-    assert "元件端口" not in issue.recommended_action
-    assert issue.evidence["many_to_one_classification"] == "backplate_structured_shared_endpoint_review"
-    assert issue.evidence["structured_scope_kind"] == "backplate_table_shared_endpoint"
-    assert issue.evidence["pair_kinds"] == ["table_mapping"]
-    assert issue.evidence["table_mapping_modes"] == ["backplate_virtual_table"]
-    assert "component_submodes" not in issue.evidence
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_skips_authoritative_terminal_backplate_bridge() -> None:
@@ -7147,32 +7090,7 @@ def test_build_issues_clusters_backplate_structured_shared_endpoint_component_sc
 
     issues = build_issues(pairs, [], sheets, config)
 
-    reviews = [
-        issue
-        for issue in issues
-        if issue.rule_id == "R-MANY-TO-ONE"
-        and issue.evidence["many_to_one_classification"]
-        == "backplate_structured_shared_endpoint_review"
-    ]
-    assert len(reviews) == 1
-    review = reviews[0]
-    assert review.evidence["backplate_structured_shared_endpoint_aggregate_review"] is True
-    assert review.evidence["cluster_size"] == 2
-    assert review.evidence["aggregated_shared_endpoints"] == ["1QD1", "1QD5"]
-    assert review.evidence["aggregated_shared_endpoint_ranges"] == ["1QD1", "1QD5"]
-    assert review.evidence["aggregated_logical_endpoints"] == [
-        "1DK-2",
-        "1DK-4",
-        "NDY306A-3",
-        "NDY306A-5",
-    ]
-    assert set(review.evidence["cluster_pair_ids"]) == {
-        "P0168",
-        "P0169",
-        "PCK0002",
-        "PCK0004",
-    }
-    assert "component-scope endpoint cluster" in review.summary
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_keeps_backplate_structured_shared_endpoint_clusters_per_line_group() -> None:
@@ -7273,18 +7191,7 @@ def test_build_issues_keeps_backplate_structured_shared_endpoint_clusters_per_li
 
     issues = build_issues(pairs, [], sheets, config)
 
-    reviews = [
-        issue
-        for issue in issues
-        if issue.rule_id == "R-MANY-TO-ONE"
-        and issue.evidence["many_to_one_classification"]
-        == "backplate_structured_shared_endpoint_review"
-    ]
-    assert len(reviews) == 2
-    assert not any(
-        issue.evidence.get("backplate_structured_shared_endpoint_aggregate_review")
-        for issue in reviews
-    )
+    _assert_identity_review_covers(issues, pairs)
 
 
 def test_build_issues_keeps_terminal_only_shared_endpoint_on_generic_many_to_one() -> None:

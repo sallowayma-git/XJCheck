@@ -106,6 +106,8 @@ _FINDINGS_FRAME_NAMES = (
     "sw_symbols", "sw_ports", "sw_strip_rows", "sw_part_instances",
     "sw_connect_labels", "sw_connect_dots", "superworks_supersession", "sw_port_coverage",
     "sw_resolution_observations", "sw_strip_agreement", "sw_device_internal_links",
+    "sw_cross_page_links", "sw_cross_page_candidates", "sw_cross_page_unresolved",
+    "sw_wire_routes",
 )
 _PRODUCTION_CORE_FINDINGS_NAMES = frozenset(
     {
@@ -126,6 +128,7 @@ _PRODUCTION_CORE_FINDINGS_NAMES = frozenset(
         "sw_part_instances.parquet", "sw_connect_labels.parquet", "sw_connect_dots.parquet",
         "superworks_supersession.parquet", "sw_port_coverage.parquet", "superworks_summary.json",
         "sw_resolution_observations.parquet", "sw_strip_agreement.parquet",
+        "sw_cross_page_links.parquet", "sw_cross_page_candidates.parquet", "sw_cross_page_unresolved.parquet",
     }
 )
 _ISSUE_STRUCTURED_COLUMNS = ("evidence", "related_pair_ids", "sheet_ids", "values", "evidence_refs")

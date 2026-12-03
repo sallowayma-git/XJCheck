@@ -254,7 +254,12 @@ def _finish(item: dict[str, Any], index: int, data: dict[str, Any]) -> dict[str,
     issue_key = str(data.get("issue_id") or "issue")
     out = {key: item.get(key) for key in _LOCATION_FIELDS if key not in {"location_id", "bbox", "renderable"}}
     out["location_id"] = str(item.get("location_id") or f"{issue_key}#{index + 1}")
-    out["role"] = str(item.get("role") or ROLE_CONFLICT_PARTY)
+    role = item.get("role") or ROLE_CONFLICT_PARTY
+    if data.get("rule_id") == "R-TERMINAL-IDENTITY":
+        paths = _as_dict(_as_dict(data.get("evidence")).get("switch_contact_paths"))
+        if isinstance(item.get("pair_id"), str) and item["pair_id"] in paths:
+            role = ROLE_WIRE
+    out["role"] = str(role)
     out["sheet_id"] = _text_or_none(out.get("sheet_id"))
     out["file_id"] = _text_or_none(out.get("file_id"))
     out["point"] = _point(out.get("point"))

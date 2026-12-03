@@ -74,7 +74,7 @@ def test_dangling_reference_is_review_and_auditable():
     assert ledger[0]["category"]=="D"
     from dwg_audit.audit.rules import build_issues
     issues=build_issues(result,[group()],[page()],{"rules":{"enable":[]}})
-    assert any(i.rule_id=="R-SUPERWORKS-CONFLICT" for i in issues)
+    assert next(i for i in issues if i.rule_id=="R-SUPERWORKS-CONFLICT").title=="SuperWORKS 元数据关联冲突"
 
 
 def test_physical_competition_is_review_separated_same_names_are_allowed():
@@ -89,6 +89,48 @@ def test_physical_competition_is_review_separated_same_names_are_allowed():
     result,_,_=run(doc,extract(doc))
     assert result[0].status=="review"
     assert "competing_physical_port_identities" in result[0].evidence["sw_conflicts"]
+    from dwg_audit.audit.rules import build_issues
+    issue = next(i for i in build_issues(result, [group()], [page()], {"rules": {"enable": []}})
+                 if i.rule_id == "R-SUPERWORKS-CONFLICT")
+    assert "互指编号为 1XD2" in issue.summary and "互指编号为 TD11" in issue.summary
+    assert "未绑定" not in issue.summary
+
+
+def test_overlapping_terminal_blocks_describe_only_their_bound_label_evidence(tmp_path):
+    from dataclasses import asdict
+
+    from dwg_audit.audit.rules import build_issues
+    from dwg_audit.desktop.state_store import DesktopStateStore
+
+    doc = ezdxf.new()
+    known, _ = symbol(doc, "端子", "1QD2")
+    other, _ = symbol(doc, "端子", "1QD3", at=(0.000001, 0))
+    other.discard_xdata("LD_SYMB2_LABEL")
+    symbol(doc, "端子", "1QD1", at=(20, 0))
+    doc.modelspace().add_line((0, 0), (20, 0))
+    result, _, _ = run(doc, extract(doc))
+    issues = build_issues(result, [group()], [page()], {"rules": {"enable": []}})
+    issue = next(i for i in issues if i.rule_id == "R-SUPERWORKS-CONFLICT")
+
+    assert issue.severity == "review"
+    assert issue.primary_pair_id == result[0].pair_id
+    assert issue.title == "端子块在该接点重叠，端子编号归属待确认"
+    assert f"/{known.dxf.handle} 的互指编号为 1QD2" in issue.summary
+    assert f"/{other.dxf.handle} 的编号标签未绑定" in issue.summary
+    assert "1QD3" not in issue.explanation
+    assert "删除" not in issue.recommended_action
+
+    old_issue = asdict(issue)
+    old_issue.update(title="SuperWORKS 元数据关联冲突", summary="metadata conflict",
+                     explanation="旧说明", recommended_action=None)
+    store = DesktopStateStore(tmp_path / "state.sqlite")
+    store.replace_issue_summaries("old-run", [old_issue])
+    restored = store.load_issue_summary("old-run", issue.issue_id)
+    assert restored is not None
+    for field in ("title", "summary", "explanation", "recommended_action", "severity", "primary_pair_id",
+                  "related_pair_ids", "evidence_refs"):
+        assert restored[field] == getattr(issue, field)
+    assert restored["locations"] == issue.evidence["locations"]
 
 
 def test_dictionary_unknown_does_not_demote_pair():
@@ -197,6 +239,205 @@ def test_metadata_touched_wire_omitted_by_legacy_gets_stable_reference():
     assert len(groups)==1 and groups[0].member_line_ids==["L1"]
     assert result[0].status=="pass" and result[0].left_value=="1XD2" and result[0].right_value=="2-1n323"
     assert ledger[0]["old_pair"] is None and ledger[0]["category"]=="A"
+
+
+def _run_folded_wire(*, middle_layer="0", middle_offset=0.0, artwork=False, crossing=False,
+                     branch=False, competing_port=False, wrong_wire_contact=False):
+    doc = ezdxf.new()
+    left, label = symbol(doc, "装置端子", "1n", pin_value="531")
+    right, _ = symbol(doc, "装置端子", "1n", at=(12, 9), pin_value="532")
+    xdata(right, "LD_SYMB2_LABEL", [(1005, label.dxf.handle)])
+    xdata(label, "LD_SYMB2_LABEL", [(1005, left.dxf.handle), (1005, right.dxf.handle)])
+    if competing_port:
+        symbol(doc, "端子", "1XD2", at=(12, 9))
+    geometry = [((0, 0), (4, 0)), ((4 + middle_offset, 0), (4 + middle_offset, 5)),
+                ((4, 5), (12, 5)), ((12, 5), (12, 9))]
+    if crossing:
+        geometry[1] = ((4 + middle_offset, -1), (4 + middle_offset, 6))
+    if branch:
+        geometry.append(((4, 3), (7, 3)))
+    entities = [doc.modelspace().add_line(a, b, dxfattribs={"layer": middle_layer if i == 1 else "0"})
+                for i, (a, b) in enumerate(geometry)]
+    lines = [replace(_line_entity(f"L{i}", e.dxf.handle, a, b), layer=e.dxf.layer,
+                     source_block_name="frame" if artwork and i == 1 else None)
+             for i, (e, (a, b)) in enumerate(zip(entities, geometry))]
+    data = extract(doc)
+    if wrong_wire_contact:
+        data.ports[1].wire_contacts[0]["wire_handle"] = "FFFF"
+    groups = []
+    output, _, _ = extract_superworks_pairs(data, pages=[page()], texts=text_items(doc), lines=lines,
+                                            line_groups=groups, pairs=[], table_mappings=[])
+    return output, groups, data, lines
+
+
+@pytest.mark.parametrize("offset", [0.0, 0.02])
+def test_folded_wire_uses_ungrouped_segments_and_one_native_claim(offset):
+    from dwg_audit.audit.native_branches import _is_schematic_plugin_continuation
+
+    pairs, groups, data, lines = _run_folded_wire(middle_offset=offset)
+    assert len(pairs) == 1
+    native = pairs[0]
+    assert (native.left_value, native.right_value, native.status) == ("1n531", "1n532", "pass")
+    assert _is_schematic_plugin_continuation(native, native.evidence)
+    evidence = native.evidence["superworks"]["wire_path"]
+    assert [segment["handle"] for segment in evidence["segments"]] == [line.handle for line in lines]
+    assert [junction["gap"] for junction in evidence["junctions"]] == pytest.approx([offset, offset, 0])
+    assert evidence["start_contact"]["wire_handle"] == lines[0].handle
+    assert evidence["end_contact"]["wire_handle"] == lines[-1].handle
+    assert next(g for g in groups if g.line_group_id == native.line_group_id).member_line_ids == [line.line_id for line in lines]
+    assert sorted(item["state"] for item in data.resolution_observations) == ["EXCLUDED", "EXCLUDED", "RESOLVED"]
+
+
+@pytest.mark.parametrize("options", [
+    {"middle_offset": 0.15},
+    {"middle_layer": "BORDER"},
+    {"artwork": True},
+    {"crossing": True},
+    {"branch": True},
+    {"competing_port": True},
+    {"wrong_wire_contact": True},
+])
+def test_folded_wire_rejects_unverified_paths(options):
+    pairs, _, _, _ = _run_folded_wire(**options)
+    assert not any("wire_path" in pair.evidence.get("superworks", {}) for pair in pairs)
+    assert not any({pair.left_value, pair.right_value} == {"1n531", "1n532"} for pair in pairs)
+
+
+@pytest.mark.parametrize(("split_edge", "mixed_layers"), [(False, False), (True, False), (True, True)])
+def test_custom_frame_contact_references_do_not_complete_each_other(split_edge, mixed_layers):
+    doc = ezdxf.new()
+    symbol(doc, "端子", "1XD2", at=(0, 0))
+    symbol(doc, "端子", "TD10", at=(0, 10))
+    outline = [((0, 10), (4, 10)), ((4, 10), (4, 0)), ((4, 0), (0, 0))]
+    contact_edges = [((0, 0), (0, 5)), ((0, 5), (0, 10))] if split_edge else [((0, 0), (0, 10))]
+    lines = []
+    for index, (start, end) in enumerate(outline + contact_edges):
+        layer = "CONNECT" if mixed_layers and index == len(outline) else "CUSTOM"
+        entity = doc.modelspace().add_line(start, end, dxfattribs={"layer": layer})
+        lines.append(replace(_line_entity(f"L{index}", entity.dxf.handle, start, end),
+                             layer=layer, dxf_visible=True))
+    data = extract(doc)
+    groups = []
+    output, _, _ = extract_superworks_pairs(data, pages=[page()], texts=text_items(doc), lines=lines,
+                                            line_groups=groups, pairs=[], table_mappings=[])
+    assert output == []
+    observed = {handle for observation in data.resolution_observations
+                if observation["reason_codes"] == ["custom_layer_requires_wire_proof"]
+                for handle in observation["source_handles"]}
+    assert {line.handle for line in lines[len(outline):] if line.layer == "CUSTOM"} <= observed
+
+
+def test_custom_line_referenced_by_its_native_wire_record_is_admitted():
+    from dwg_audit.extract.superworks_loggen import read_page_wire_routes
+    from test_superworks_wire_route_admission import _loggen
+
+    doc = ezdxf.new()
+    left, _ = symbol(doc, "端子", "1XD2", at=(0, 0))
+    right, _ = symbol(doc, "端子", "TD10", at=(20, 0))
+    wire = doc.modelspace().add_line((0, 0), (20, 0), dxfattribs={"layer": "CUSTOM"})
+    _loggen(doc, wire.dxf.handle, [(left.dxf.handle, "1", "端子"), (right.dxf.handle, "1", "端子")])
+    line = replace(_line_entity("L1", wire.dxf.handle, (0, 0), (20, 0)), layer="CUSTOM", dxf_visible=True)
+    data = extract(doc)
+    data.wire_route_pages.append(read_page_wire_routes(doc, file_id="F1", sheet_id="S1"))
+    output, _, _ = extract_superworks_pairs(data, pages=[page()], texts=text_items(doc), lines=[line],
+                                            line_groups=[], pairs=[], table_mappings=[],
+                                            wire_route_sheet_numbers={"F1": "1"})
+    native, = output
+    assert (native.left_value, native.right_value, native.status) == ("1XD2", "TD10", "pass")
+    assert native.evidence["sw_wire_route"]["wire_confirmed"]
+
+
+@pytest.mark.parametrize("scenario", [
+    "verified", "mixed_layers", "untagged_segment", "empty_style", "unknown_style",
+    "wrong_anchor_handle", "wrong_anchor_pin", "ambiguous_terminal", "closed_frame",
+    "hidden_layer", "frozen_layer", "hidden_entity", "frame_layer", "open_gap", "interior_branch",
+])
+def test_folded_wire_requires_independent_style_evidence_for_each_custom_segment(scenario):
+    import re
+
+    from dwg_audit.extract.cad_extract import _extract_graphic_entity, _layer_visibility_by_name
+    from dwg_audit.extract.superworks_loggen import read_page_wire_routes
+    from dwg_audit.utils.ids import IdFactory
+    from test_superworks_wire_route_admission import _loggen
+
+    doc = ezdxf.new()
+    for layer in ("CUSTOM", "CUSTOM_2", "BORDER"):
+        doc.layers.new(layer)
+    symbol(doc, "端子", "1XD2", at=(0, 0))
+    symbol(doc, "端子", "1XD3", at=(12, 9))
+    if scenario == "ambiguous_terminal":
+        symbol(doc, "端子", "1XD3", at=(12, 9))
+    anchor_left, _ = symbol(doc, "端子", "TD10", at=(30, 20))
+    anchor_right, _ = symbol(doc, "端子", "TD11", at=(40, 20))
+    model = doc.modelspace()
+    style = "电流回路线:*"
+    anchor = model.add_line((30, 20), (40, 20))
+    xdata(anchor, "LD_LINE_STYLE", [(1000, style)])
+    reference = anchor
+    if scenario == "wrong_anchor_handle":
+        reference = model.add_line((30, 30), (40, 30))
+        xdata(reference, "LD_LINE_STYLE", [(1000, style)])
+    record = _loggen(doc, reference.dxf.handle, [
+        (anchor_left.dxf.handle, "1", "端子"),
+        (anchor_right.dxf.handle, "2" if scenario == "wrong_anchor_pin" else "1", "端子"),
+    ])
+    points = [(0, 0), (4, 0), (4, 5), (12, 5), (12, 9)]
+    wires = []
+    for index, (start, end) in enumerate(zip(points, points[1:])):
+        layer = "CUSTOM_2" if index == 1 else "CUSTOM"
+        if index == 1 and scenario == "frame_layer":
+            layer = "BORDER"
+        if index == 1 and scenario == "open_gap":
+            start, end = (4.15, 0), (4.15, 5)
+        wire = model.add_line(start, end, dxfattribs={"layer": layer})
+        value = style
+        if index == 1 and scenario in {"empty_style", "unknown_style"}:
+            value = "" if scenario == "empty_style" else "Decoration"
+        if index != 1 or scenario != "untagged_segment":
+            xdata(wire, "LD_LINE_STYLE", [(1000, value)])
+        wires.append(wire)
+    if scenario == "hidden_layer":
+        doc.layers.get("CUSTOM_2").off()
+    if scenario == "frozen_layer":
+        doc.layers.get("CUSTOM_2").freeze()
+    if scenario == "hidden_entity":
+        wires[1].dxf.invisible = 1
+    if scenario == "closed_frame":
+        for start, end in zip([(0, 0), (-4, 0), (-4, 9)], [(-4, 0), (-4, 9), (12, 9)]):
+            model.add_line(start, end, dxfattribs={"layer": "CUSTOM"})
+    if scenario == "interior_branch":
+        model.add_line((4, 3), (7, 3), dxfattribs={"layer": "CUSTOM"})
+    if scenario == "verified":
+        wires[1].dxf.layer = "CUSTOM"
+        model.add_line((1, 7), (5, 7), dxfattribs={"layer": "CUSTOM"})
+
+    lines = []
+    line_ids = IdFactory("L")
+    visibility = _layer_visibility_by_name(doc)
+    for entity in model.query("LINE"):
+        _extract_graphic_entity(entity, sheet=page(), numeric_pattern=re.compile(r"\d+"),
+            text_ids=IdFactory("T"), line_ids=line_ids, block_ids=IdFactory("B"), polyline_ids=IdFactory("P"),
+            sheet_texts=[], sheet_lines=lines, sheet_blocks=[], sheet_polylines=[], layer_visibility_by_name=visibility)
+    data = extract(doc)
+    data.wire_route_pages.append(read_page_wire_routes(doc, file_id="F1", sheet_id="S1"))
+    groups = []
+    if scenario == "untagged_segment":
+        untagged = next(line for line in lines if line.handle == wires[1].dxf.handle)
+        groups.append(LineGroup("GL", "S1", "F1", 4, 0, 4, 5, 5, 1.0, [untagged.line_id], ["CUSTOM_2"], "vertical"))
+    pairs, _, _ = extract_superworks_pairs(data, pages=[page()], texts=text_items(doc), lines=lines,
+                                            line_groups=groups, pairs=[], table_mappings=[], native_only=True)
+    recovered = [pair for pair in pairs if pair.evidence.get("superworks", {}).get("wire_path")]
+    if scenario not in {"verified", "mixed_layers"}:
+        assert recovered == []
+        assert not any({pair.left_value, pair.right_value} == {"1XD2", "1XD3"} for pair in pairs)
+        return
+    native, = recovered
+    assert (native.left_value, native.right_value, native.status) == ("1XD2", "1XD3", "pass")
+    segments = native.evidence["superworks"]["wire_path"]["segments"]
+    assert [segment["handle"] for segment in segments] == [wire.dxf.handle for wire in wires]
+    assert all(segment["wire_style_evidence"] == {
+        "style": style, "anchor_line_handle": anchor.dxf.handle, "loggen_record_handle": record.dxf.handle,
+    } for segment in segments)
 
 
 def test_port_without_real_wire_cannot_promote_legacy_pair():
@@ -326,12 +567,14 @@ def test_connect_label_stub_pair_uses_short_symbol_lines_and_ignores_long_frame_
     assert "FRAME" not in {line.line_id for line in support}
 
 
-def test_two_metadata_destinations_replacing_one_legacy_pair_have_unique_ids():
+def test_two_unverified_metadata_destinations_keep_legacy_pair_and_unique_ids():
     from dwg_audit.domain.models import SwPartInstance,SwConnectLabel
     part=SwPartInstance("PART","S1","F1",insert_handle="A",label={"handle":"B","text_id":"TB"})
     connections=[SwConnectLabel(f"C{n}","S1","F1",text={"handle":f"H{n}","text_id":"DEST","value":value},
                     part_id="PART",port_number=str(n),endpoint_identity=f"1DK-{n}") for n,value in [(1,"ZD1"),(2,"ZD2")]]
     old=replace(pair(),pair_kind="component_mapping",right_text_id="DEST")
     output,_,ledger=run(ezdxf.new(),SuperworksData(part_instances=[part],connect_labels=connections),[old])
-    assert len(output)==2 and len({p.pair_id for p in output})==2
-    assert {p.left_value for p in output}=={"1DK-1","1DK-2"}
+    assert len(output)==3 and len({p.pair_id for p in output})==3
+    assert old in output
+    assert {p.left_value for p in output if p is not old}=={"1DK-1","1DK-2"}
+    assert not any(entry.get("old_pair") and entry["old_pair"]["pair_id"] == old.pair_id for entry in ledger)

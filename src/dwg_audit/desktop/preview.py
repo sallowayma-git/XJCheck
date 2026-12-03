@@ -224,6 +224,7 @@ def render_project_preview(
     if not sheet_id:
         raise ValueError("sheet_id is required when issue_id is not provided.")
 
+    issue_row = _connector_conflict_location(issue_row, sheet_id)
     retained_geometry = store.load_preview_geometry(resolved_run_id, sheet_id)
     if retained_geometry is not None:
         frames = _frames_from_preview_geometry(retained_geometry)
@@ -532,31 +533,31 @@ def _build_svg(
     focus_boxes_svg = list((highlight or {}).get("boxes") or [])
     if focus_boxes_svg:
         svg_lines.extend(_focus_box_markup(focus_boxes_svg, sx, sy, issue_row))
-    elif highlight is not None:
+    if highlight is not None and _has_segment(highlight):
         start = highlight["start"]
         end = highlight["end"]
-        min_hx = min(start[0], end[0])
-        max_hx = max(start[0], end[0])
-        min_hy = min(start[1], end[1])
-        max_hy = max(start[1], end[1])
+        segments = highlight.get("segments") or [(start, end)]
+        xs, ys = zip(*(point for segment in segments for point in segment))
         # Padding in world units, then projected to screen.
         world_pad = max(_extent_span(extent) * 0.04, 2.0)
-        rect_x = sx(min_hx - world_pad)
-        rect_y = sy(max_hy + world_pad)
-        rect_w = round(abs(sx(max_hx + world_pad) - sx(min_hx - world_pad)), 2)
-        rect_h = round(abs(sy(min_hy - world_pad) - sy(max_hy + world_pad)), 2)
+        rect_x = sx(min(xs) - world_pad)
+        rect_y = sy(max(ys) + world_pad)
+        rect_w = round(abs(sx(max(xs) + world_pad) - rect_x), 2)
+        rect_h = round(abs(sy(min(ys) - world_pad) - rect_y), 2)
+        highlight_id = "issue-connector-wire" if "segments" in highlight else "issue-highlight"
+        svg_lines.append(f'<g id="{highlight_id}">')
+        if not focus_boxes_svg:
+            svg_lines.append(
+                f'<rect x="{rect_x}" y="{rect_y}" width="{rect_w}" height="{rect_h}" '
+                f'fill="rgba(176, 45, 32, 0.08)" stroke="#b02d20" stroke-width="{round(highlight_stroke, 2)}" />'
+            )
 
         svg_lines.extend(
             [
-                "<g id=\"issue-highlight\">",
-                (
-                    f"<rect x=\"{rect_x}\" y=\"{rect_y}\" width=\"{rect_w}\" height=\"{rect_h}\" "
-                    f"fill=\"rgba(176, 45, 32, 0.08)\" stroke=\"#b02d20\" "
-                    f"stroke-width=\"{round(highlight_stroke, 2)}\" />"
-                ),
-                (
-                    f"<line x1=\"{sx(start[0])}\" y1=\"{sy(start[1])}\" x2=\"{sx(end[0])}\" y2=\"{sy(end[1])}\" "
+                *(
+                    f"<line x1=\"{sx(a[0])}\" y1=\"{sy(a[1])}\" x2=\"{sx(b[0])}\" y2=\"{sy(b[1])}\" "
                     f"stroke=\"#b02d20\" stroke-dasharray=\"5 4\" opacity=\"0.45\" stroke-width=\"1.5\" />"
+                    for a, b in segments
                 ),
                 f"<circle cx=\"{sx(start[0])}\" cy=\"{sy(start[1])}\" r=\"{round(endpoint_r, 2)}\" fill=\"none\" stroke=\"#b02d20\" />",
                 f"<circle cx=\"{sx(end[0])}\" cy=\"{sy(end[1])}\" r=\"{round(endpoint_r, 2)}\" fill=\"none\" stroke=\"#b02d20\" />",
@@ -828,7 +829,7 @@ def _resolve_focus_extent(
 
     start = highlight["start"]
     end = highlight["end"]
-    points: list[tuple[float, float]] = [start, end]
+    points: list[tuple[float, float]] = [point for segment in highlight.get("segments", [(start, end)]) for point in segment]
 
     evidence = _decode_jsonish(issue_row.get("evidence")) if issue_row is not None else None
     if isinstance(evidence, dict):
@@ -1118,6 +1119,26 @@ def _issue_row_from_sqlite(issues: list[dict[str, Any]], issue_id: str) -> pd.Se
     return None
 
 
+def _connector_conflict_location(issue_row: pd.Series | None, sheet_id: str) -> pd.Series | None:
+    if issue_row is None:
+        return None
+    evidence = _decode_jsonish(issue_row.get("evidence")) or {}
+    witnesses = evidence.get("connector_witnesses") if isinstance(evidence, dict) else None
+    if not witnesses:
+        return issue_row
+    refs = _decode_jsonish(issue_row.get("evidence_refs")) or []
+    matching = [ref for ref in refs if ref.get("sheet_id") == sheet_id and ref.get("pair_id") in witnesses]
+    if len(matching) != 1:
+        return issue_row
+    [ref] = matching
+    wire = witnesses[ref["pair_id"]].get("wire_path") or {}
+    evidence = {**evidence, "line_start": ref.get("line_start"), "line_end": ref.get("line_end"),
+                "left_point": ref.get("point"), "right_point": ref.get("peer_point"),
+                "connector_preview_segments": wire.get("segments") or []}
+    return pd.Series({**issue_row.to_dict(), "sheet_id": sheet_id, "line_group_id": ref.get("line_group_id"),
+                      "left_value": ref.get("left_value"), "right_value": ref.get("right_value"), "evidence": evidence})
+
+
 def _resolve_page_row(
     *,
     pages: pd.DataFrame,
@@ -1171,12 +1192,9 @@ def _extent_from_highlight(highlight: dict[str, Any] | None) -> tuple[float, flo
         min_x, min_y, max_x, max_y = (float(v) for v in highlight["bbox"])
         pad = max(max(max_x - min_x, max_y - min_y) * 0.8, 20.0)
         return (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
-    start = highlight["start"]
-    end = highlight["end"]
-    min_x = min(start[0], end[0])
-    max_x = max(start[0], end[0])
-    min_y = min(start[1], end[1])
-    max_y = max(start[1], end[1])
+    segments = highlight.get("segments") or [(highlight["start"], highlight["end"])]
+    xs, ys = zip(*(point for segment in segments for point in segment))
+    min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
     pad = max(max(max_x - min_x, max_y - min_y) * 0.8, 20.0)
     return (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
 
@@ -1200,18 +1218,17 @@ def _extent_from_issue_evidence(issue_row: pd.Series | None) -> tuple[float, flo
 
 
 def _synthetic_line_frame(highlight: dict[str, Any], *, sheet_id: str) -> pd.DataFrame:
-    start = highlight["start"]
-    end = highlight["end"]
+    segments = highlight.get("segments") or [(highlight["start"], highlight["end"])]
     return pd.DataFrame(
         [
             {
-                "line_id": "synthetic-issue-line",
+                "line_id": f"synthetic-issue-line-{index}",
                 "sheet_id": sheet_id,
                 "start_x": float(start[0]),
                 "start_y": float(start[1]),
                 "end_x": float(end[0]),
                 "end_y": float(end[1]),
-            }
+            } for index, (start, end) in enumerate(segments)
         ]
     )
 
@@ -1261,9 +1278,18 @@ def _resolve_highlight(
     selected_sheet_id: str | None = None,
     focus_bboxes: list[tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any] | None:
-    if focus_bboxes:
-        # Explicit location boxes replace the line-group lookup entirely.
-        return {"bbox": _union_bbox(focus_bboxes), "boxes": list(focus_bboxes)}
+    evidence = _decode_jsonish(issue_row.get("evidence")) if issue_row is not None else None
+    focus = {"bbox": _union_bbox(focus_bboxes), "boxes": list(focus_bboxes)} if focus_bboxes else {}
+    if isinstance(evidence, dict) and (not line_group_id or line_group_id == issue_row.get("line_group_id")):
+        path = evidence.get("connector_preview_segments") or []
+        if path and all(isinstance(segment, dict) and _is_point_pair(segment.get("start"))
+                        and _is_point_pair(segment.get("end")) for segment in path):
+            segments = [(tuple(float(x) for x in segment["start"]), tuple(float(x) for x in segment["end"]))
+                        for segment in path]
+            return {**focus, "start": segments[0][0], "end": segments[-1][1], "segments": segments}
+    if focus:
+        # Explicit location boxes replace the line-group lookup.
+        return focus
     if line_group_id and not line_groups.empty:
         matches = line_groups[line_groups["line_group_id"].astype(str) == line_group_id]
         if not matches.empty:
@@ -1277,7 +1303,6 @@ def _resolve_highlight(
     issue_sheet_id = str(issue_row.get("sheet_id") or "")
     if selected_sheet_id and issue_sheet_id and issue_sheet_id != selected_sheet_id:
         return None
-    evidence = _decode_jsonish(issue_row.get("evidence"))
     if isinstance(evidence, dict):
         line_start = evidence.get("line_start")
         line_end = evidence.get("line_end")
@@ -1455,6 +1480,7 @@ def _json_bbox(value: object) -> tuple[float, float, float, float] | None:
 
 def _humanize_rule_id(rule_id: str) -> str:
     mapping = {
+        "R-TERMINAL-IDENTITY": "端子身份待确认",
         "R-CROSS-PAGE-CONFLICT": "跨页端子冲突",
         "R-ONE-TO-MANY": "一对多连接",
         "R-MANY-TO-ONE": "多对一连接",

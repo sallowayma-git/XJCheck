@@ -13,6 +13,7 @@ from typing import Any
 
 from dwg_audit.domain.issue_locations import derive_locations_from_refs
 from dwg_audit.domain.issue_layers import USER_VISIBLE_RULE_IDS
+from dwg_audit.domain.superworks_conflict_wording import terminal_block_overlap_wording
 
 
 _PREVIEW_GEOMETRY_SCHEMA_VERSION = 2
@@ -1409,6 +1410,7 @@ def _issue_row_to_summary(row: sqlite3.Row) -> dict[str, Any]:
     }
     # Results stored before locations existed are normalized from their refs; DB rows are unchanged.
     summary["locations"] = derive_locations_from_refs(summary)
+    summary.update(terminal_block_overlap_wording(summary["rule_id"], evidence))
     return summary
 
 

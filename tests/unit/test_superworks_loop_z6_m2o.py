@@ -12,6 +12,7 @@ the shared terminal, and a group with one unexplained left end.
 """
 
 from __future__ import annotations
+from tests.support.identity_fixtures import declare_backplate_port
 
 from dwg_audit.audit import rules as R
 from dwg_audit.audit.rule_base import IssueFactory
@@ -190,7 +191,7 @@ def _gd1_shape_pairs(extra: list[Pair] | None = None) -> list[Pair]:
     """Row 162D (1n103 | 1GD1 | 1DK1-4), backplate device record 1n/NDY306A-3, pin alias 1n103,
     direct lines 1GD1-2YD1 and 1GD1-1n103 (terminal-terminal), component port 1DK1-4 on 1GD1."""
     return [
-        _device_table("P1", "S16", "1n/NDY306A-3", "1GD1", "T2050"),
+        declare_backplate_port(_device_table("P1", "S16", "1n/NDY306A-3", "1GD1", "T2050"), "1n", 1, 3),
         _component("C1", "S16", "1n103", "1GD1", "T2050", confidence=0.5, status="review"),
         _component("C2", "S18", "1DK1-4", "1GD1", "T3063"),
         _sw_line("W2", "S09", "2YD1", "1GD1", ("端子", "端子")),

@@ -26,7 +26,7 @@ def _page():
 
 def _native_row(pair_id, *, connection_handle, left_text="TPIN", right_text="TLBL", left="3-21KK-2",
                 right="3-21CD11"):
-    evidence = {"component_submode": NATIVE_SUBMODE, "source": "superworks",
+    evidence = {"component_submode": NATIVE_SUBMODE, "source": "superworks", "independent_pin_verification": True,
                 "superworks": {"source": "superworks", "connection_handle": connection_handle, "part_id": "SW:F1:S1:/B2EE"}}
     return Pair(pair_id, None, "S1", "F1", None, left_value=left, right_value=right, confidence=0.99, status="pass",
                 rationale="native", evidence=evidence, pair_kind="component_mapping", confidence_bucket="high",
@@ -84,13 +84,14 @@ def test_native_owned_label_leaves_unrelated_component_claims_alone():
 
 
 def test_label_without_native_row_still_generates_its_own_row():
-    # No native row yet: the label's row is generated and replaces the legacy claim (round-25 path, id kept).
+    # A metadata proposal is generated, while the geometric claim remains until pin verification.
     legacy = _legacy_component("PC0066", left_text="TLBL", right_text="TOTHER")
     output, _, ledger = _run_label([legacy], _label())
     native_rows = [p for p in output if (p.evidence or {}).get("component_submode") == NATIVE_SUBMODE]
     assert len(native_rows) == 1
     assert native_rows[0].pair_kind == "component_mapping"
-    assert any(entry["old_pair"] and entry["old_pair"]["pair_id"] == "PC0066" for entry in ledger)
+    assert any(pair is legacy for pair in output)
+    assert not any(entry["old_pair"] and entry["old_pair"]["pair_id"] == "PC0066" for entry in ledger)
 
 
 # 2. Nested definition copies and ancestor/descendant contacts.

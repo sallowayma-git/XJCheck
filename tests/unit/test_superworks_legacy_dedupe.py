@@ -170,6 +170,7 @@ def test_sw_review_pair_is_not_a_superseder():
 def test_legacy_superseded_by_sw_component_row():
     sw_row = _pair("PW_CMP", "1A3", "2B7", kind="component_mapping",
                    evidence={"source": "component_mapping", "component_submode": "superworks_connect_line_port",
+                             "independent_pin_verification": True,
                              "superworks": {"source": "superworks", "port_number": "1"}})
     kept, ledger = _run([_legacy(), sw_row])
     out = _by_id(kept)

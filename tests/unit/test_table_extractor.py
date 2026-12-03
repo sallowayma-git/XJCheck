@@ -1,3 +1,5 @@
+import pytest
+
 from dwg_audit.audit.table_extractor import extract_table_pairs
 from dwg_audit.audit.table_extractor import extract_component_panel_port_table_pairs
 from dwg_audit.audit.table_extractor import extract_terminal_header_table_pairs
@@ -80,10 +82,11 @@ def test_grid_separator_prevents_lower_header_claiming_upper_rows() -> None:
     assert not any(m["header_text_id"] == "BOTTOM" and m["middle_text_id"].startswith("TOP") for m in mappings)
 
 
-def test_model_slot_identity_requires_unique_explicit_same_row_slot() -> None:
+@pytest.mark.parametrize("model_layer", ["CH", "0"])
+def test_model_slot_identity_requires_unique_explicit_same_row_slot(model_layer: str) -> None:
     from dwg_audit.audit.table_extractor import _backplate_numbered_model_slot
     header = _make_text("MODEL", 60, 100, "ABC305", source_block_name="REAR")
-    header.layer = "CH"
+    header.layer = model_layer
     header.handle = "OWNER:VIRTUAL:HEADER"
     slot = _make_text("SLOT", 47.5, 100, "17", source_block_name="REAR")
     slot.layer = "0"
@@ -103,7 +106,8 @@ def test_model_slot_identity_requires_unique_explicit_same_row_slot() -> None:
     assert _backplate_numbered_model_slot(header, [header, slot]) is None
 
 
-def test_numbered_model_header_stops_before_the_next_plugin_rows() -> None:
+@pytest.mark.parametrize("model_layer", ["CH", "0"])
+def test_numbered_model_header_stops_before_the_next_plugin_rows(model_layer: str) -> None:
     sheet = _make_sheet(audit_area_bbox=(0, 0, 300, 260))
     sheet.sheet_category = "背板接线图"
     sheet.sheet_title = "7n REAR WIRING"
@@ -111,7 +115,7 @@ def test_numbered_model_header_stops_before_the_next_plugin_rows() -> None:
     texts = [_make_text("INSTANCE", 50, 250, "7n")]
     for slot, model, y in ((20, "ABC305", 230), (21, "DEF307", 200)):
         header = _make_text(f"H{slot}", 120, y, model, source_block_name="UNSEEN-REAR")
-        header.layer = "CH"
+        header.layer = model_layer
         header.handle = f"OWNER:VIRTUAL:H{slot}"
         number = _make_text(f"SLOT{slot}", 107.5, y, str(slot), source_block_name="UNSEEN-REAR")
         number.layer = "0"
@@ -126,6 +130,54 @@ def test_numbered_model_header_stops_before_the_next_plugin_rows() -> None:
     assert {(p.left_value, p.right_value) for p in pairs} == {
         (f"7n{slot}{row:02d}", f"7UD{slot*10+row}") for slot in (20, 21) for row in range(1,4)}
     assert all(p.evidence["table_mapping"]["plugin_slot_authority"] == "same_row_model_and_slot" for p in pairs)
+
+
+@pytest.mark.parametrize("model_layer", ["CH", "0"])
+@pytest.mark.parametrize("second_slot", [12, 13])
+def test_same_model_backplate_plugins_use_slot_identity_across_pages(
+    model_layer: str, second_slot: int,
+) -> None:
+    from dwg_audit.audit.rules import build_issues
+
+    sheets, texts = [], []
+    for index, slot in enumerate((12, second_slot)):
+        sheet = _make_sheet(sheet_id=f"S{index}", audit_area_bbox=(0, 0, 300, 260))
+        sheet.file_id = f"F{index}"
+        sheet.sheet_category = "背板接线图"
+        sheet.sheet_title = f"1n REAR WIRING {index + 1}"
+        sheet.audit_role = "secondary"
+        sheets.append(sheet)
+        block = f"UNSEEN-REAR-{index}"
+        header = _make_text(f"H{index}", 120, 230, "NCK305", source_block_name=block)
+        header.layer = model_layer
+        number = _make_text(f"SLOT{index}", 107.5, 230, str(slot), source_block_name=block)
+        number.layer = "0"
+        local = [header, number]
+        for row in range(1, 7):
+            endpoint_number = (row + 1) // 2 + index * 6
+            endpoint = f"1CD{endpoint_number}" if row % 2 else f"1CLP{endpoint_number}-2"
+            local.extend([
+                _make_text(f"R{index}-{row}", 107.5 if row % 2 else 132.5,
+                           230 - ((row + 1) // 2) * 5, f"{row:02d}",
+                           is_numeric_candidate=True, source_block_name=block),
+                _make_text(f"E{index}-{row}", 95 if row % 2 else 145,
+                           230 - ((row + 1) // 2) * 5, endpoint),
+            ])
+        for text in local:
+            text.sheet_id, text.file_id = sheet.sheet_id, sheet.file_id
+            text.handle = f"OWNER{index}:VIRTUAL:{text.text_id}" if text.source_block_name else text.text_id
+        texts.extend(local)
+
+    pairs, _ = extract_table_pairs(texts, [], [], sheets, DEFAULT_CONFIG)
+
+    assert len(pairs) == 12
+    assert ("1n1205", "1CD3") in {(p.left_value, p.right_value) for p in pairs}
+    assert (f"1n{second_slot}05", "1CD9") in {(p.left_value, p.right_value) for p in pairs}
+    assert all(p.evidence["table_mapping"]["plugin_slot_text_id"] == f"SLOT{index}"
+               for index, sheet in enumerate(sheets) for p in pairs if p.sheet_id == sheet.sheet_id)
+    cross_page = [issue for issue in build_issues(pairs, [], sheets, DEFAULT_CONFIG)
+                  if issue.rule_id == "R-CROSS-PAGE-CONFLICT"]
+    assert bool(cross_page) == (second_slot == 12)
 
 
 def _make_sheet(
@@ -253,7 +305,7 @@ def _make_text(
         text_id=text_id,
         sheet_id="S1",
         file_id="F1",
-        handle=f"TH{text_id}",
+        handle=f"FIXTURE:{source_block_name}:VIRTUAL:{text_id}" if source_block_name else f"TH{text_id}",
         entity_type="TEXT",
         text=value,
         normalized_text=value,

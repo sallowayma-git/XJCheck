@@ -68,6 +68,8 @@ _CORE_FRAME_NAMES = (
     "sw_connect_dots",
     "sw_port_coverage",
     "sw_device_internal_links",
+    "sw_cross_page_candidates",
+    "sw_wire_routes",
 )
 
 _DIAGNOSTIC_AUDIT_NAMES = (
@@ -182,7 +184,19 @@ def rerun_audit_from_findings(
         for _, row in frames.get("terminal_candidates", pd.DataFrame()).iterrows()
     ]
 
-    issues = build_issues(pairs, line_groups, pages, config, terminal_candidates=terminal_candidates)
+    reference_candidates = frames.get("sw_cross_page_candidates", pd.DataFrame()).to_dict("records")
+    reference_inputs = {"cross_page_reference_candidates": reference_candidates} if reference_candidates else {}
+    route_frame = frames.get("sw_wire_routes", pd.DataFrame())
+    if not route_frame.empty:
+        from dwg_audit.audit.native_branch_nets import NativeBranchNetEvidence
+
+        loggen_routes = route_frame[route_frame["source_kind"] == "LOGGEN"]
+        if (loggen_routes["end_count"] >= 3).any():
+            reference_inputs["native_branch_nets"] = NativeBranchNetEvidence(
+                *(_frame_records(frames.get(name, pd.DataFrame())) for name in ("lines", "sw_ports", "sw_connect_dots")),
+                _frame_records(loggen_routes), line_groups,
+            )
+    issues = build_issues(pairs, line_groups, pages, config, terminal_candidates=terminal_candidates, **reference_inputs)
     from dwg_audit.audit.recognition_coordinator import resolve_recognition_gaps
     observations = frames.get("sw_resolution_observations", pd.DataFrame()).to_dict("records")
     for item in observations:

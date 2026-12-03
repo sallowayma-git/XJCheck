@@ -179,6 +179,8 @@ class LineEntity:
     bbox_max_x: float
     bbox_max_y: float
     source_block_name: str | None = None
+    dxf_visible: bool | None = None
+    native_wire_style: str | None = None
 
 
 @dataclass(slots=True)

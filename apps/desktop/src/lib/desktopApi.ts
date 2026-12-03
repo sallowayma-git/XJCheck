@@ -784,6 +784,7 @@ function deriveHandlingClass(issue: {
     return "error"
   }
   const ruleDefaults: Record<string, string> = {
+    "R-TERMINAL-IDENTITY": "review",
     "R-CROSS-PAGE-CONFLICT": "error",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "error",
     "R-SEMANTIC-MAPPING-CONFLICT": "error",

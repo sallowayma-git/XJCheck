@@ -2775,6 +2775,7 @@ function resolveHandlingClass(issue: Pick<IssueSummary, "handling_class" | "rule
     return "error"
   }
   const ruleDefaults: Record<string, string> = {
+    "R-TERMINAL-IDENTITY": "review",
     "R-CROSS-PAGE-CONFLICT": "error",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "error",
     "R-SEMANTIC-MAPPING-CONFLICT": "error",
@@ -3210,6 +3211,7 @@ function labelRule(value: string | null | undefined): string {
     return "未分类"
   }
   const map: Record<string, string> = {
+    "R-TERMINAL-IDENTITY": "端子身份待确认",
     "R-CROSS-PAGE-CONFLICT": "同一端子跨图接线不一致",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "端子表与图内连线不一致",
     "R-SEMANTIC-MAPPING-CONFLICT": "端子含义对应不一致",
@@ -3237,6 +3239,7 @@ function labelIssueType(value: string | null | undefined): string {
     return "-"
   }
   const map: Record<string, string> = {
+    terminal_identity_gap: "端子身份待确认",
     pair_missing_side: "导线只识别到一端",
     pair_low_confidence: "导线两端配对不确定",
     duplicate_same_line: "同一导线重复标注",
