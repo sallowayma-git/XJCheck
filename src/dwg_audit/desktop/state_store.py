@@ -4,13 +4,14 @@ import json
 import sqlite3
 import zlib
 import shutil
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from dwg_audit.desktop import coverage_review
 from dwg_audit.domain.issue_locations import derive_locations_from_refs
 from dwg_audit.domain.issue_layers import USER_VISIBLE_RULE_IDS
 from dwg_audit.domain.superworks_conflict_wording import terminal_block_overlap_wording
@@ -135,7 +136,8 @@ class DesktopStateStore:
 
             self._remember_recent(conn, dict(run_id=run_id, session_id=session_id, project_id=project_id,
                 project_name=project_name, input_root=input_root, artifact_dir=artifact_dir, updated_at=now,
-                status=status, sheet_count=sheet_count, pair_count=pair_count, issue_count=issue_count))
+                status=status, sheet_count=sheet_count, pair_count=pair_count, issue_count=issue_count,
+                coverage_project_key=(metadata or {}).get("coverage_project_key")))
 
     def replace_issue_summaries(self, run_id: str, issues: list[dict[str, Any]], *, _connection: sqlite3.Connection | None = None) -> None:
         issues = [
@@ -318,7 +320,8 @@ class DesktopStateStore:
 
     @staticmethod
     def _retain_session(conn, session_id):
-        for table in ("preview_geometries", "page_findings", "issue_summaries", "diagnostic_summaries", "page_facts"):
+        for table in ("preview_geometries", "page_findings", "issue_summaries", "diagnostic_summaries",
+                      "page_facts", "coverage_items"):
             conn.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT run_id FROM runs WHERE ? IS NULL OR session_id != ?)", (session_id, session_id))
         conn.execute("DELETE FROM runs WHERE ? IS NULL OR session_id != ?", (session_id, session_id))
 
@@ -337,7 +340,13 @@ class DesktopStateStore:
                     raise ValueError("An incomplete batch cannot replace the successful snapshot")
                 if run["sheet_count"] <= 0:
                     raise ValueError("A project without drawing pages cannot replace the successful snapshot")
+                # Even a legacy re-import without inventory must retain the scoped
+                # key so explicit project deletion can clear its review history.
+                run = {**run, "metadata": {**(run.get("metadata") or {}),
+                        "coverage_project_key": coverage_review.project_key(project),
+                        "coverage_available": "coverage" in project}}
                 self.record_run(**run, _connection=conn)
+                coverage_review.replace_inventory(conn, project)
                 self.replace_issue_summaries(run["run_id"], project["issues"], _connection=conn)
                 self.replace_diagnostic_summaries(
                     run["run_id"], project.get("diagnostics", []), _connection=conn
@@ -349,6 +358,18 @@ class DesktopStateStore:
                     conn.execute("INSERT INTO page_facts VALUES (?, ?, ?)", (run["run_id"], project["project_root"],
                         sqlite3.Binary(zlib.compress(json.dumps(project["page_facts"], ensure_ascii=False, separators=(",", ":")).encode(), 6))))
             self._retain_session(conn, session_id)
+
+    def coverage_request(self, project_id: str, run_id: str, command: str, **options) -> dict:
+        from dwg_audit.desktop.machine_prelabels import locate
+
+        labels = locate(self.db_path, options.pop("machine_prelabels", None))
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE" if command == "set-coverage-decision" else "BEGIN")
+            review = coverage_review.CoverageReview(conn, project_id, run_id, labels)
+            handler = {"load-result-coverage": review.page, "load-coverage-detail": review.detail,
+                       "coverage-preview": review.preview,
+                       "set-coverage-decision": review.decide, "export-coverage-learning": review.export}
+            return handler[command](**options)
 
     def load_current_page_facts(self) -> dict:
         with self._connect() as conn:
@@ -825,6 +846,7 @@ class DesktopStateStore:
                     (session_id,),
                 ).fetchall()
             ]
+            conn.execute("DELETE FROM coverage_items WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)", (session_id,))
             conn.execute("DELETE FROM page_facts WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)", (session_id,))
             conn.execute("DELETE FROM preview_geometries WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)", (session_id,))
             conn.execute("DELETE FROM page_findings WHERE run_id IN (SELECT run_id FROM runs WHERE session_id = ?)", (session_id,))
@@ -859,6 +881,9 @@ class DesktopStateStore:
 
     def purge_project(self, project_id: str) -> int:
         with self._connect() as conn:
+            conn.execute("""DELETE FROM coverage_reviews WHERE project_key IN (
+                SELECT json_extract(payload_json,'$.coverage_project_key') FROM recent_projects WHERE project_id=?
+            )""", (project_id,))
             conn.execute("DELETE FROM recent_projects WHERE project_id = ?", (project_id,))
             run_ids = [
                 row["run_id"]
@@ -870,6 +895,7 @@ class DesktopStateStore:
             if not run_ids:
                 return 0
             placeholders = ",".join("?" for _ in run_ids)
+            conn.execute(f"DELETE FROM coverage_items WHERE run_id IN ({placeholders})", run_ids)
             conn.execute(f"DELETE FROM page_facts WHERE run_id IN ({placeholders})", run_ids)
             conn.execute(f"DELETE FROM preview_geometries WHERE run_id IN ({placeholders})", run_ids)
             conn.execute(f"DELETE FROM page_findings WHERE run_id IN ({placeholders})", run_ids)
@@ -894,6 +920,7 @@ class DesktopStateStore:
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
+            conn.executescript(coverage_review.SCHEMA)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS recent_projects (

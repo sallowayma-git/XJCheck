@@ -471,6 +471,9 @@ def build_issues(
         issues.extend(build_cross_page_reference_issues(context, cross_page_reference_candidates))
     for rule in select_rules(_RULES, enabled):
         issues.extend(rule.runner(context))
+    if native_branch_nets is not None:
+        from dwg_audit.audit.native_component_nets import consolidate_net_reviews
+        issues = consolidate_net_reviews(issues)
     # First merge technical duplicates, then attach user-facing handling buckets
     # and review groups so the workbench can triage hundreds of findings.
     return classify_and_group_issues(cluster_issues(issues))
@@ -1231,9 +1234,11 @@ def _part_marker_cross_page_conflicts(context: RuleContext, strip_links) -> list
 
 
 def _run_cross_page_conflict(context: RuleContext) -> list[Issue]:
+    from dwg_audit.audit.native_component_nets import component_net_issues
     strip_links = _superworks_strip_link_index(context.pairs)
     issues = _part_marker_cross_page_conflicts(context, strip_links)
     issues.extend(_drawn_connector_cross_page_conflicts(context))
+    issues.extend(component_net_issues(context))
     schematic_pins = _schematic_device_pin_index(context.pairs)
     scoped_pairs=defaultdict(list)
     for pair in _high_confidence_pairs(context):

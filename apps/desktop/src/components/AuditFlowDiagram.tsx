@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { summarizeRanking, type RankingFlow } from "../lib/terminalRanker"
 
 export type AuditFlowDot = {
   id: string
@@ -28,20 +29,22 @@ type AuditFlowDiagramProps = {
   routeCounts: AuditFlowRouteCounts
   totalIssues: number
   coverageByProject: AuditFlowCoverage[]
+  ranking: RankingFlow
   activeStage: string
   isAnalyzing: boolean
   isComplete: boolean
   flowDots: AuditFlowDot[]
 }
 
-type NodeKey = "input" | "sw" | "v1" | "v2" | "coord" | "result"
-type EdgeKey = "input>sw" | "sw>coord" | "sw>v1" | "v1>coord" | "sw>v2" | "v2>coord" | "coord>result"
+type NodeKey = "input" | "sw" | "v1" | "v2" | "coord" | "result" | "rank"
+type JourneyEdge = "input>sw" | "sw>coord" | "sw>v1" | "v1>coord" | "sw>v2" | "v2>coord" | "coord>result"
+type EdgeKey = JourneyEdge | "coord>rank"
 
 type Journey = {
   id: string
   label: string
   failed: boolean
-  edges: EdgeKey[]
+  edges: JourneyEdge[]
   step: number
   edgeStart: number
   pauseUntil: number | null
@@ -60,7 +63,7 @@ type Geometry = {
   paths: Record<EdgeKey, string>
 }
 
-const NODE_KEYS: NodeKey[] = ["input", "sw", "v1", "v2", "coord", "result"]
+const NODE_KEYS: NodeKey[] = ["input", "sw", "v1", "v2", "coord", "result", "rank"]
 const STAGE_ORDER = ["scan", "convert", "extract", "pair", "audit", "render"]
 
 /** 同时在途的圆点上限（性能）。 */
@@ -75,10 +78,11 @@ const EDGES: Array<{ key: EdgeKey; from: NodeKey; to: NodeKey; fromX: number; to
   { key: "v1>coord", from: "v1", to: "coord", fromX: 0.5, toX: 0.3, branch: true },
   { key: "sw>v2", from: "sw", to: "v2", fromX: 0.7, toX: 0.5, branch: true },
   { key: "v2>coord", from: "v2", to: "coord", fromX: 0.5, toX: 0.7, branch: true },
-  { key: "coord>result", from: "coord", to: "result", fromX: 0.5, toX: 0.5, branch: false },
+  { key: "coord>result", from: "coord", to: "result", fromX: 0.35, toX: 0.5, branch: false },
+  { key: "coord>rank", from: "coord", to: "rank", fromX: 0.65, toX: 0.5, branch: true },
 ]
 
-const EDGE_DURATION_MS: Record<EdgeKey, number> = {
+const EDGE_DURATION_MS: Record<JourneyEdge, number> = {
   "input>sw": 640,
   "sw>coord": 820,
   "sw>v1": 620,
@@ -88,7 +92,7 @@ const EDGE_DURATION_MS: Record<EdgeKey, number> = {
   "coord>result": 860,
 }
 
-const EDGE_TARGET: Record<EdgeKey, NodeKey> = {
+const EDGE_TARGET: Record<JourneyEdge, NodeKey> = {
   "input>sw": "sw",
   "sw>coord": "coord",
   "sw>v1": "v1",
@@ -110,17 +114,17 @@ function routeEdges(
   from: AuditFlowDot["phase"],
   to: AuditFlowDot["phase"],
   branch: AuditFlowDot["branch"],
-): EdgeKey[] {
+): JourneyEdge[] {
   const nodes: NodeKey[] = ["input", "sw", ...(branch ? [branch] : []), "coord", "result"]
   const start = nodes.indexOf(PHASE_NODE[from])
   const end = nodes.indexOf(PHASE_NODE[to])
   if (start < 0 || end <= start) {
     return []
   }
-  const edges: EdgeKey[] = []
+  const edges: JourneyEdge[] = []
   const chain = nodes.slice(start, end + 1)
   for (let index = 0; index < chain.length - 1; index += 1) {
-    edges.push(`${chain[index]}>${chain[index + 1]}` as EdgeKey)
+    edges.push(`${chain[index]}>${chain[index + 1]}` as JourneyEdge)
   }
   return edges
 }
@@ -179,6 +183,7 @@ export function AuditFlowDiagram({
   routeCounts,
   totalIssues,
   coverageByProject,
+  ranking,
   activeStage,
   isAnalyzing,
   isComplete,
@@ -199,12 +204,13 @@ export function AuditFlowDiagram({
   const inputActive = isAnalyzing && (activeStage === "scan" || activeStage === "convert")
   const swActive = isAnalyzing && activeStage === "extract"
   const coordActive = isAnalyzing && (activeStage === "pair" || activeStage === "audit")
+  const rank = summarizeRanking(ranking, isAnalyzing, isComplete)
   const idle = !isAnalyzing && !isComplete && processedPages === 0 && flowDots.length === 0
   const status = isComplete ? "已完成" : isAnalyzing ? "处理中" : "等待开始"
   const statusTone = isComplete ? "is-complete" : isAnalyzing ? "is-running" : "is-idle"
   const note = isComplete
-    ? "图纸已全部汇入结果，覆盖率按项目列出"
-    : "图纸逐页进入 SuperWORKS，需要时由 V1、V2 补证后汇入协调审计"
+    ? "排序建议可在“识别覆盖”中查看，不计入接线问题。"
+    : "三引擎汇总后，神经网络在本机对端子标注排序，仅供复核。"
 
   const flashNode = (key: NodeKey) => {
     const element = nodeRefs.current[key]
@@ -411,7 +417,7 @@ export function AuditFlowDiagram({
         <span className={`flow-status ${statusTone}`}>{status}</span>
       </div>
       <p className="flow-note">{note}</p>
-      <div className="flow-stage" aria-label="图纸从输入、SuperWORKS 识别到按需协同、协调审计和结果的数据流">
+      <div className="flow-stage" aria-label="三引擎识别与协调，分别输出接线校验结果和神经网络排序建议">
         <div ref={containerRef} className={`flow-diagram ${idle ? "is-idle" : ""}`}>
           {geometry ? (
             <svg
@@ -428,7 +434,7 @@ export function AuditFlowDiagram({
                 </marker>
               </defs>
               {EDGES.map((edge) => {
-                const live = edge.branch ? branchEdgeLive : mainEdgeLive
+                const live = edge.key === "coord>rank" ? rank.active : edge.branch ? branchEdgeLive : mainEdgeLive
                 const className = `flow-line ${edge.branch ? "is-branch" : "is-main"} ${live ? "is-live" : ""}`
                 return (
                   <path
@@ -511,7 +517,7 @@ export function AuditFlowDiagram({
             done={isComplete}
             icon={<IconMerge />}
             title="协调审计"
-            subtitle="汇总三引擎结果并核对"
+            subtitle="核对三引擎证据"
             count={`${coordinatedPages} 页`}
           />
 
@@ -525,11 +531,26 @@ export function AuditFlowDiagram({
             done={isComplete}
             icon={<IconReport />}
             title="审计结果"
-            subtitle="问题与覆盖率"
-            count={`${totalIssues} 条`}
+            subtitle={`接线问题 ${totalIssues} 条`}
           >
             <div className="flow-coverage-list" aria-label="各项目识别覆盖率">
               {coverageLines}
+            </div>
+          </FlowNode>
+
+          <FlowNode
+            nodeKey="rank"
+            nodeRef={(element) => { nodeRefs.current.rank = element }}
+            className="flow-ranking"
+            active={rank.active}
+            done={rank.finished}
+            icon={<IconNetwork />}
+            title="端侧神经网络"
+            subtitle={rank.state}
+          >
+            <div className="flow-coverage-list" role="status" title={rank.versions || undefined}>
+              <span>{rank.detail}</span>
+              {rank.versions && <span>仅供复核 · {rank.versions}</span>}
             </div>
           </FlowNode>
 
@@ -637,6 +658,17 @@ function IconReport() {
       <rect x="5" y="4" width="14" height="17" rx="2" />
       <path d="M9 4h6v3H9z" />
       <path d="m9 13 2 2 4-4" />
+    </svg>
+  )
+}
+
+function IconNetwork() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m5 6 5-2m-5 2 5 6m-5 6 5-6m-5 6 5 2m4-16 5 7m-5 1h5m-5 8 5-7" />
+      <circle cx="4" cy="6" r="1.8" /><circle cx="4" cy="18" r="1.8" />
+      <circle cx="12" cy="4" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="12" cy="20" r="1.8" />
+      <circle cx="20" cy="12" r="1.8" />
     </svg>
   )
 }

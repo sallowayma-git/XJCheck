@@ -190,6 +190,7 @@ def test_production_writer_short_circuits_shadow_artifacts(monkeypatch, tmp_path
         "primitive_segments.parquet",
         "text_assignments.parquet",
         "entity_coverage_summary.parquet",
+        "physical_coverage.jsonl.gz",
     }
     payload = json.loads((findings_dir / "findings.json").read_text(encoding="utf-8"))
     assert payload["run_profile"] == "production"

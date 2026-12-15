@@ -22,15 +22,40 @@ DESKTOP_ROOT = REPO_ROOT / "apps" / "desktop"
 
 def test_tauri_bundle_declares_sidecar_and_oda_resource_directories() -> None:
     config = json.loads((DESKTOP_ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
-
-    resources = config["bundle"]["resources"]
-
-    assert resources["resources/sidecar/*"] == "sidecar/"
-    assert resources["resources/oda/*"] == "oda/"
-    # Tauri flattens a recursive glob into its destination. Map the Qt plugin
-    # directory explicitly so qwindows.dll remains under oda/platforms/.
-    assert resources["resources/oda/platforms/*"] == "oda/platforms/"
+    package = json.loads((DESKTOP_ROOT / "package.json").read_text(encoding="utf-8"))
+    release = json.loads((DESKTOP_ROOT / "src-tauri" / "tauri.release.conf.json").read_text(encoding="utf-8"))
+    build = package["scripts"]["tauri:build"]
+    assert "verify-sidecar.mjs && tauri build --config src-tauri/tauri.release.conf.json" in build
+    assert not config["bundle"]["active"] and not config["bundle"].get("resources")
+    assert release["bundle"]["active"]
+    # Do not ship staging markers, local annotations or developer documentation.
+    assert release["bundle"]["resources"] == {
+        "resources/sidecar/dwg-audit-sidecar.exe": "sidecar/dwg-audit-sidecar.exe",
+        "resources/oda/ODAFileConverter.exe": "oda/ODAFileConverter.exe",
+        "resources/oda/qt.conf": "oda/qt.conf",
+        "resources/oda/*.dll": "oda/",
+        "resources/oda/*.tx": "oda/",
+        "resources/oda/platforms/qwindows.dll": "oda/platforms/qwindows.dll",
+    }
     assert config["bundle"]["targets"] == "nsis"
+
+
+def test_model_probe_checks_embedded_weights_and_inference(monkeypatch, capsys) -> None:
+    from dwg_audit import _terminal_weights
+    from dwg_audit.desktop.sidecar_entry import main
+    from dwg_audit.terminal_label_ranker import bundled_model, score
+
+    monkeypatch.setattr(sys, "argv", ["dwg-audit-sidecar", "terminal-model-info"])
+    main()
+    model = bundled_model()
+    assert json.loads(capsys.readouterr().out) == {
+        "version": model["version"],
+        "sha256": _terminal_weights.SHA256,
+        "probe": score(model, [0.5] * len(model["features"])),
+    }
+    monkeypatch.setattr(_terminal_weights, "MODEL", "{}")
+    with pytest.raises(ValueError, match="checksum"):
+        main()
 
 
 def test_sidecar_packaging_hook_matches_runtime_candidates() -> None:

@@ -1,12 +1,11 @@
 """SuperWORKS wire-route records read from LD_SYMB2LOGGEN and LD_PARTCONNECTLINE.
 
-Each record names the two ends of one drawn wire as SuperWORKS endpoint identities. The pages are
+Records can name one or more ends and one or more drawn wire segments. The pages are
 read from the DXF documents cad_extract already has open (read_page_wire_routes), and resolved
 against the SuperWORKS ports (build_wire_route_rows). The rows are written to sw_wire_routes.parquet.
 
-The rows feed production only through superworks_extractor: eligible records (two unconsumed
-terminal ends on one audited sheet) become SuperWORKS wire pairs, and the others are reconciled
-against existing pairs as evidence. This module itself never creates pairs or issues.
+Only eligible two-ended records become pairs in superworks_extractor. Other rows can
+corroborate physical contacts or a native branch. This module never creates pairs or issues.
 
 Two record kinds are read:
 - LD_SYMB2LOGGEN_DICTIONARY (root dictionary, one XRECORD per wire): CONNECTLINEHANDLE
@@ -109,7 +108,9 @@ def _loggen_routes(doc: Any, file_id: str, sheet_id: str) -> list[dict[str, Any]
         for name, value in zip(values[::2], values[1::2]):
             fields.setdefault(name.strip().upper(), value)
         reasons = []
-        wire_handle = _normalized_handle(fields.get("CONNECTLINEHANDLE"))
+        handles = [_normalized_handle(h) for h in fields.get("CONNECTLINEHANDLE", "").split("||")]
+        if not all(handles) or len(set(handles)) != len(handles):
+            handles = []
         ends = []
         for name in sorted((k for k in fields if _PART_KEY.fullmatch(k)), key=lambda k: int(_PART_KEY.fullmatch(k)[1])):
             part = _parse_part2(fields[name])
@@ -126,7 +127,7 @@ def _loggen_routes(doc: Any, file_id: str, sheet_id: str) -> list[dict[str, Any]
             "source_handle": str(record.dxf.handle),
             "owner_handle": str(getattr(record.dxf, "owner", "") or ""),
             "logical_pin": "",
-            "wire_handles": [wire_handle] if wire_handle else [],
+            "wire_handles": handles,
             "linestyle": fields.get("LINESTYLE", "").strip(),
             "lineno": {"raw": lineno_raw, **(lineno or {})},
             "ends": ends,
@@ -134,7 +135,7 @@ def _loggen_routes(doc: Any, file_id: str, sheet_id: str) -> list[dict[str, Any]
             "reasons": reasons,
             "record_key": str(key),
         }
-        if not wire_handle:
+        if not handles:
             reasons.append("wire_handle_missing")
         routes.append(route)
     return routes
@@ -348,11 +349,15 @@ class EndpointIndex:
         if not files:
             return {"status": "xpage_target_not_sw", "identity": None, "identity_source": None,
                     "port_ids": [], "file_id": None, "category": ""}
-        if len(files) > 1 and page_no:
+        if page_no and self.sheet_numbers:
             wanted = page_no.lstrip("0")
-            narrowed = [f for f in files if self.sheet_numbers.get(f, "").lstrip("0") == wanted]
-            if narrowed:
-                files = narrowed
+            # Handles are local to a drawing. Even a unique hit elsewhere is
+            # not the target of a reference to a different, known sheet.
+            numbered = {f: str(self.sheet_numbers.get(f) or "").strip() for f in files}
+            files = [f for f, no in numbered.items() if not no or no.lstrip("0") == wanted]
+            if not files:
+                return {"status": "xpage_sheet_mismatch", "identity": None, "identity_source": None,
+                        "port_ids": [], "file_id": None, "category": ""}
         if len(files) != 1:
             return {"status": "xpage_ambiguous", "identity": None, "identity_source": None,
                     "port_ids": [], "file_id": None, "category": ""}
@@ -440,8 +445,10 @@ def resolve_wire_routes(pages: list[PageWireRoutes], index: EndpointIndex) -> li
                 "source_handle": route["source_handle"],
                 "owner_handle": route["owner_handle"],
                 "logical_pin": route["logical_pin"],
-                "wire_handle": route["wire_handles"][0] if route["wire_handles"] else None,
-                "wire_entity_kind": route["wire_entity_kinds"][0] if route["wire_entity_kinds"] else None,
+                # Scalar consumers must never use the first segment as the whole network.
+                "wire_handle": route["wire_handles"][0] if len(route["wire_handles"]) == 1 else None,
+                "wire_entity_kind": route["wire_entity_kinds"][0] if len(route["wire_handles"]) == 1 else None,
+                "wire_handles_json": _json(route["wire_handles"]),
                 "linestyle": route["linestyle"],
                 "end_count": len(ends_out),
                 "resolved_end_count": len(resolved),
@@ -514,4 +521,5 @@ _ROW_COLUMNS = (
     "owner_handle", "logical_pin", "wire_handle", "wire_entity_kind", "linestyle", "end_count",
     "resolved_end_count", "both_ends_resolved", "lineno_raw", "lineno_end_index",
     "ends_json", "reason_codes_json", "admission_status", "admission_reason", "admitted_pair_id",
+    "wire_handles_json", "component_net_json",
 )

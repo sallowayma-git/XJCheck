@@ -73,6 +73,8 @@ def page_fact_fingerprint(project_root, config):
     import hashlib
     from importlib.metadata import version
     digest = hashlib.sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode())
+    # Frozen desktop distributions do not necessarily include the producer .py files.
+    digest.update(b"native-pin-and-frame-refs-v1")
     digest.update(version("ezdxf").encode())
     for path in sorted(p for p in Path(project_root).rglob("*") if p.suffix.casefold() in {".xml", ".prj"}):
         digest.update(str(path.relative_to(project_root)).encode())

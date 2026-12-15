@@ -47,6 +47,16 @@ def _two_end_record(wire="CC", extra=()):
     ]
 
 
+@pytest.mark.parametrize("raw,expected", [("CA||CB||CC", ["CA", "CB", "CC"]),
+                                         ("CA||||CC", []), ("CA||CA", []), ("CA||oops", [])])
+def test_multisegment_metadata_never_exposes_a_partial_scalar_wire(raw, expected):
+    document = _loggen_document([("LD_SYMB2LOGGEN_1", _two_end_record(wire=raw))])
+    page = read_page_wire_routes(document, file_id="F1", sheet_id="S1")
+    row, = resolve_wire_routes([page], EndpointIndex(_superworks()))
+    assert json.loads(row["wire_handles_json"]) == expected
+    assert row["wire_handle"] is None and row["wire_entity_kind"] is None
+
+
 def test_loggen_two_end_record_resolves_both_ends_to_sw_identities() -> None:
     document = _loggen_document([("LD_SYMB2LOGGEN_1", _two_end_record())])
     superworks = _superworks(
@@ -169,6 +179,15 @@ def test_cross_page_target_ambiguous_without_page_number_is_reported() -> None:
     resolved = index.cross_page_end("8ED7", "1", "06")
     assert resolved["status"] == "resolved" and resolved["identity"] == "B1"
     assert index.cross_page_end("FFFF", "1", "")["status"] == "xpage_target_not_sw"
+
+
+def test_unique_handle_on_the_wrong_page_is_not_a_cross_page_witness() -> None:
+    sw = _superworks(ports=[_sw_port("F9", "8ED7", "1", "B1", "装置端子")])
+    index = EndpointIndex(sw, {"F8": "08", "F9": "09"})
+    end = index.cross_page_end("8ED7", "1", "08")
+    assert end["status"] == "xpage_sheet_mismatch"
+    assert not end["port_ids"] and not end["identity"] and not end["file_id"]
+    assert index.cross_page_end("8ED7", "1", "9")["identity"] == "B1"
 
 
 def test_collect_rows_from_saved_dxf_isolates_failing_page(tmp_path) -> None:

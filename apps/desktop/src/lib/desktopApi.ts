@@ -8,6 +8,7 @@ import type { AnalyzeSessionRequest, AnalyzeSessionResult, DiagnosticPage, Issue
 import type { DesktopSettings } from "./settings"
 import { defaultSettings, normalizeSettings } from "./settings"
 import { createSerialQueue, humanizeDeleteErrorMessage, type ProjectDeleteOutcome } from "./projectDeletion"
+import { checkCoverageTarget, decisionPayload, type CoverageRun, type CoverageQuery, type CoverageDetail, type CoveragePage, type Decision } from "./coverage"
 
 const DESKTOP_EVENT_NAME = "dwg-audit://sidecar-event"
 
@@ -19,6 +20,10 @@ const COMMANDS = {
   loadResultIssues: "desktop_load_result_issues",
   loadResultDiagnostics: "desktop_load_result_diagnostics",
   loadResultIssueDetail: "desktop_load_result_issue_detail",
+  loadResultCoverage: "desktop_load_result_coverage",
+  loadCoverageDetail: "desktop_load_coverage_detail",
+  setCoverageDecision: "desktop_set_coverage_decision",
+  exportCoverageLearning: "desktop_export_coverage_learning",
   cancelResultLoad: "desktop_cancel_result_load",
   registerPreviewSession: "desktop_register_preview_session",
   renderPreview: "desktop_render_preview",
@@ -44,6 +49,25 @@ export const desktopApi = {
 
   isNative(): boolean {
     return isTauri()
+  },
+
+  async loadResultCoverage(run: CoverageRun, query: CoverageQuery) {
+    const page = await invoke<CoveragePage>(COMMANDS.loadResultCoverage, { ...run, ...query })
+    return checkCoverageTarget(run, page)
+  },
+
+  async loadCoverageDetail(run: CoverageRun, itemId: string, alternativeSearch = "") {
+    const detail = await invoke<CoverageDetail>(COMMANDS.loadCoverageDetail, { ...run, itemId, alternativeSearch })
+    return checkCoverageTarget(run, detail, itemId)
+  },
+
+  async setCoverageDecision(run: CoverageRun, itemId: string, decision: Decision) {
+    const detail = await invoke<CoverageDetail>(COMMANDS.setCoverageDecision, { ...run, itemId, ...decisionPayload(decision) })
+    return checkCoverageTarget(run, detail, itemId)
+  },
+
+  async exportCoverageLearning(run: CoverageRun) {
+    return invoke<{ path: string; counts: Record<string, number> } | null>(COMMANDS.exportCoverageLearning, { ...run })
   },
 
   async analyzeSession(request: AnalyzeSessionRequest, onEvent: (event: SidecarEvent) => void): Promise<AnalyzeSessionResult> {

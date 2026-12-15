@@ -357,6 +357,7 @@ export type IncompleteExtractionEvent = {
 }
 
 export type SidecarEvent =
+  | import("./lib/terminalRanker").RankingEvent
   | RunStartedEvent
   | ProjectStartedEvent
   | ProjectArtifactsReadyEvent

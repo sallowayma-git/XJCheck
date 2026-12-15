@@ -2058,6 +2058,64 @@ def test_closed_tall_polyline_enclosure_edge_shadows_ordinary_pair() -> None:
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("position", ["inside", "boundary", "spread"])
+def test_duplicate_frame_body_requires_consistent_geometry_and_ownership(reverse, position):
+    frames = [("A", 105.0), ("B", 105.2)]
+    if position == "spread":
+        frames.append(("C", 104.8))  # Each is close to A, but B and C are distinct.
+    if reverse:
+        frames.reverse()
+    lines = [
+        line for handle, x in frames
+        for line in _closed_frame_lines(parent_handle=handle, line_prefix=handle, x1=x)
+    ]
+    ids = [handle + "0" for handle, _ in frames]
+    group = LineGroup("G1", "S1", "F1", 105, 80, 150, 80, 45, .55, ids, ["0"])
+    pair = _pair({})
+    body = _panel_text("BODY", "TC2", x=105.1 if position == "boundary" else 120, y=90)
+
+    _shadow_closed_tall_polyline_enclosure_ordinary_pairs([pair], [group], lines, [body])
+
+    if position == "inside":
+        enclosure = pair.evidence["closed_polyline_enclosure"]
+        assert enclosure["bbox"] == [105, 80, 150, 110]
+        assert enclosure["parent_handles"] == ["A", "B"]
+        assert enclosure["electrical_union_eligible"] is False
+    else:
+        assert pair.evidence == {}
+
+
+@pytest.mark.parametrize("second_y", [82.9, 83.2])
+def test_duplicate_frames_near_wire_require_the_same_unique_match(second_y):
+    frame = _pair({}, line_group_id="FRAME", left_text_id="T", right_value=None)
+    wire = _pair({}, pair_id="WIRE", line_group_id="WIRE", left_text_id="T", right_value=None)
+    other = _pair({}, pair_id="OTHER", line_group_id="OTHER", left_text_id="T", right_value=None)
+    lines = [
+        *_closed_frame_lines(parent_handle="B", line_prefix="B", y1=second_y),
+        *_closed_frame_lines(parent_handle="A", line_prefix="A", y1=83.0),
+        _panel_line("W", handle="W", start_x=110, start_y=80, end_x=145, end_y=80, layer="CONNECT"),
+        _panel_line("O", handle="O", start_x=110, start_y=80, end_x=115, end_y=80, layer="CONNECT"),
+    ]
+    groups = [
+        LineGroup("FRAME", "S1", "F1", 105, 83, 150, 83, 45, .55, ["B0", "A0"], ["0"]),
+        LineGroup("WIRE", "S1", "F1", 110, 80, 145, 80, 35, .85, ["W"], ["CONNECT"]),
+        LineGroup("OTHER", "S1", "F1", 110, 80, 115, 80, 5, .85, ["O"], ["CONNECT"]),
+    ]
+    _shadow_closed_tall_polyline_enclosure_ordinary_pairs(
+        [frame, wire, other], groups, lines, [_panel_text("T", "21", x=105, y=80)]
+    )
+    if second_y < 83:
+        assert frame.evidence["closed_polyline_enclosure"]["canonical_pair_id"] == "WIRE"
+        assert wire.evidence["auxiliary_enclosure_matches"] == [
+            {"frame_pair_id": "P1", "overlap_ratio": 1.0, "span_ratio": round(35 / 45, 4), "y_delta": 3.0}
+        ]
+    else:
+        # Only one of the two frames is within the text-height tolerance.
+        assert frame.evidence == wire.evidence == {}
+    assert other.evidence == {}
+
+
 def test_closed_polyline_duplicate_edge_shadows_only_with_unique_connect_claim() -> None:
     frame_pair = _pair(
         {},

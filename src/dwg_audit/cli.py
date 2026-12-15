@@ -362,6 +362,31 @@ def export_findings(
         typer.echo(f"- {project / 'findings'}")
 
 
+@app.command("inspect-physical-coverage")
+def inspect_physical_coverage(
+    project: Path = typer.Option(..., "--project", exists=True, file_okay=False, resolve_path=True),
+    kind: str | None = typer.Option(None, "--kind", help="port, wire, or network"),
+    sheet: str | None = typer.Option(None, "--sheet", help="Drawing sheet ID"),
+    status: str | None = typer.Option(None, "--status", help="Coverage status, such as connected_unresolved"),
+    reference: str | None = typer.Option(None, "--reference", help="Physical ID or source CAD handle"),
+    details: bool = typer.Option(False, "--details", help="Print matching evidence as JSON Lines"),
+) -> None:
+    """Read physical coverage counts and trace individual observations to their sources."""
+    from dwg_audit.report.physical_coverage import DETAILS_NAME, read_physical_coverage
+
+    findings = project if project.name == "findings" else project / "findings"
+    if not (findings / DETAILS_NAME).is_file():
+        raise typer.BadParameter("No physical coverage found. Run analyze-project on the project first.")
+    if kind and kind not in {"port", "wire", "network"}:
+        raise typer.BadParameter("Kind must be port, wire, or network.")
+    if details or any((kind, sheet, status, reference)):
+        for row in read_physical_coverage(findings, kind=kind, sheet=sheet, status=status, reference=reference):
+            typer.echo(json.dumps(row, ensure_ascii=False))
+        return
+    payload = json.loads((findings / "findings.json").read_text(encoding="utf-8"))
+    typer.echo(json.dumps(payload["physical_coverage_summary"], ensure_ascii=False, indent=2))
+
+
 @app.command("run-audit")
 def run_audit(
     findings: Path = typer.Option(..., "--findings", exists=True, file_okay=False, dir_okay=True, resolve_path=True),

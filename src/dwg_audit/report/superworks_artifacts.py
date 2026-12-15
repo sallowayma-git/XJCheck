@@ -36,6 +36,16 @@ def write_superworks_artifacts(artifacts, findings_dir, *, compact=False):
         rows=[]
         for item in getattr(data,attr):
             row=asdict(item)
+            if attr == "symbols" and item.category in ("端子", "装置端子"):
+                # Retain the physical marker and *original* slot evidence for
+                # offline comparison. SwPort.pin may already carry a sibling's
+                # shared display value. Leave all live audit objects untouched.
+                raw = getattr(data, "native_symbol_refs", {}).get((item.file_id, item.sheet_id, item.insert_handle))
+                keys = ("visible", "point_markers", "label_reference", "pin_references")
+                if raw and all(k in raw for k in keys) and item.instance_path == "/" + item.insert_handle:
+                    row["validation"]["terminal_evidence"] = {key: raw[key] for key in keys}
+                    if raw.get("exclusive_label_handle"):
+                        row["validation"]["terminal_evidence"]["exclusive_label_handle"] = raw["exclusive_label_handle"]
             row["project_id"]=artifacts.scan.manifest.project_id
             for key,value in row.items():
                 if isinstance(value,(list,dict,tuple)):
@@ -311,6 +321,7 @@ def write_superworks_artifacts(artifacts, findings_dir, *, compact=False):
         summary["strip_agreement"].pop("comparisons")
         summary["strip_agreement"]["details_artifact"] = "sw_strip_agreement.parquet"
     (findings_dir/"superworks_summary.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
+    return cross_page, device_internal
 
 
 def _coverage_by_page(rows,pages):

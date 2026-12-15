@@ -713,18 +713,19 @@
 
 .flow-stage {
   min-height: 0;
+  container-type: inline-size;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 6px 2px 2px;
+  padding: 8px 8px 2px;
 }
 
 .flow-diagram {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(5, auto);
-  row-gap: 20px;
-  column-gap: 8px;
+  row-gap: 17px;
+  column-gap: 14px;
   align-items: center;
   isolation: isolate;
 }
@@ -967,11 +968,13 @@
 .flow-node-v1 {
   grid-column: 1;
   grid-row: 3;
+  margin-right: 36px;
 }
 
 .flow-node-v2 {
-  grid-column: 3;
+  grid-column: 2;
   grid-row: 3;
+  margin-left: 36px;
 }
 
 .flow-node-v .flow-node-count {
@@ -983,7 +986,7 @@
 }
 
 .flow-branch-label {
-  grid-column: 2;
+  grid-column: 1 / -1;
   grid-row: 3;
   z-index: 2;
   justify-self: center;
@@ -1003,12 +1006,44 @@
   width: 84%;
 }
 
-.flow-node-result {
-  grid-column: 1 / -1;
+.flow-node-result, .flow-ranking {
   grid-row: 5;
-  justify-self: center;
-  width: 94%;
-  padding: 10px 12px;
+  align-self: stretch;
+  padding: 8px;
+}
+
+.flow-node-result { grid-column: 1; }
+
+.flow-ranking {
+  grid-column: 2;
+  border-color: #90b9b2;
+  background: #edf6f2;
+}
+
+.flow-ranking .flow-node-icon {
+  background: #d8ece5;
+  color: #216457;
+}
+
+.flow-ranking .flow-node-body strong { color: #184f47; }
+
+@container (max-width: 365px) {
+  .flow-node-result .flow-node-icon, .flow-ranking .flow-node-icon { display: none; }
+  .flow-node-main { gap: 5px; }
+}
+
+@media (max-height: 860px) {
+  .flow-diagram { row-gap: 13px; }
+  .flow-diagram .flow-node { padding-block: 4px; gap: 3px; }
+  .flow-diagram .flow-coverage-list { padding-top: 3px; }
+}
+
+@media (min-width: 1181px) and (max-height: 800px) {
+  /* The status banner already carries the same live text as the heading. */
+  .process-stages > .section-heading { display: none; }
+  .process-stages .stage-card { padding-block: 5px; min-height: 48px; }
+  .process-status-banner { min-height: 30px; margin-bottom: 6px; }
+  .process-layout { grid-template-rows: auto 124px minmax(0, 1fr); }
 }
 
 .flow-node-result.is-active {
@@ -2006,15 +2041,16 @@
   flex-direction: column;
   gap: 8px;
   padding: 8px 10px;
-  min-height: 0;
+  min-height: max-content;
   --tb-control-h: calc(32px * var(--ui-font-scale));
 }
 
-/* 第一行：指标（左）+ 项目与覆盖率（右，可截断）+ 诊断明细 + 收起（最右，不换行） */
+/* 窄窗和较大字号下，允许项目与诊断区移到下一行。 */
 .result-toolbar-bar {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 12px;
   min-width: 0;
   min-height: var(--tb-control-h);
@@ -2023,7 +2059,8 @@
 .result-toolbar-metrics {
   display: flex;
   align-items: center;
-  flex: 0 0 auto;
+  flex-wrap: wrap;
+  flex: 1 1 auto;
   gap: 4px;
   min-width: 0;
 }
@@ -2098,7 +2135,7 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  flex: 1 1 auto;
+  flex: 1 1 27rem;
   gap: 12px;
   min-width: 0;
   overflow: hidden;

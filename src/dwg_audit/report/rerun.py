@@ -195,6 +195,7 @@ def rerun_audit_from_findings(
             reference_inputs["native_branch_nets"] = NativeBranchNetEvidence(
                 *(_frame_records(frames.get(name, pd.DataFrame())) for name in ("lines", "sw_ports", "sw_connect_dots")),
                 _frame_records(loggen_routes), line_groups,
+                pointers=_frame_records(route_frame[route_frame["source_kind"] == "PCL"]),
             )
     issues = build_issues(pairs, line_groups, pages, config, terminal_candidates=terminal_candidates, **reference_inputs)
     from dwg_audit.audit.recognition_coordinator import resolve_recognition_gaps

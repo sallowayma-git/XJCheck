@@ -73,6 +73,11 @@ cd apps\desktop
 npm run tauri:build
 ```
 
+端子文字排序模型随校验引擎离线运行。安装包构建前会调用已打包引擎的
+`terminal-model-info`，执行推理并比对仓库中的权重校验值。
+发布资源清单在 `src-tauri/tauri.release.conf.json`，仅打入引擎和转换所需文件。
+训练脚本、项目预标注、原图和本机构建信息均无需分发。
+
 产物通常在：
 
 - `src-tauri/target/release/dwg_audit_desktop.exe`

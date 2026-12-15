@@ -82,6 +82,9 @@ def cad_text_geometry(entity: Any) -> dict[str, Any]:
             return {}
         return {
             "corners": [[p.x, p.y] for p in vertices],
+            # Keep the plane before projecting to XY. A tilted text can have
+            # its insertion in the drawing plane and its layout outside it.
+            "in_xy_plane": all(abs(p.z) <= 1e-3 for p in vertices),
             "top_left": [top_left.x, top_left.y],
             "axis_x": [(top_right.x-top_left.x)/width, (top_right.y-top_left.y)/width],
             "axis_down": [(bottom_left.x-top_left.x)/height, (bottom_left.y-top_left.y)/height],

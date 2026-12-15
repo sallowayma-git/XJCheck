@@ -509,6 +509,8 @@ def analyze_input_root(
             )
             from dwg_audit.audit.recognition_coordinator import finalize_evidence
             pairs = finalize_evidence(pairs, shared_context)
+            from dwg_audit.audit.native_component_nets import bind_component_nets
+            bind_component_nets(superworks, audit_lines)
             stage_seconds["merge"] = time.perf_counter() - stage_started
 
         if current_page_facts is not None:
@@ -576,6 +578,7 @@ def analyze_input_root(
             superworks=superworks,
             superworks_supersession=superworks_supersession,
             sw_backplate_contradictions=sw_backplate_contradictions,
+            terminal_port_bindings=terminal_port_bindings,
         )
         # 把 PageClassification 和 table_mappings 透传给 artifacts 写入层
         artifacts_page_classifications = classifications
@@ -588,6 +591,7 @@ def analyze_input_root(
             page_classifications=artifacts_page_classifications,
             table_mappings=artifacts_table_mappings,
             extraction_gate=extraction_gate,
+            event_sink=event_sink,
         )
         _write_sw_wire_routes(project_dir, superworks, logger)
         stage_seconds["write"] = time.perf_counter() - stage_started

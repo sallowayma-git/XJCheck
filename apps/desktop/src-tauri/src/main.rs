@@ -28,6 +28,7 @@ use serde_json::Value;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 
 mod sidecar_runtime;
 
@@ -489,6 +490,122 @@ async fn desktop_set_issue_status(
     ];
     push_optional_arg(&mut args, "--run-id", run_id);
     run_sidecar_json_async(app, args).await
+}
+
+fn coverage_args(command: &str, project_id: String, run_id: String) -> Result<Vec<String>, String> {
+    if project_id.trim().is_empty() || run_id.trim().is_empty() {
+        return Err("请选择一次具体的校验记录。".to_string());
+    }
+    let mut args = vec![
+        command.to_string(),
+        format!("--project-id={project_id}"),
+        format!("--run-id={run_id}"),
+        "--state-db".to_string(),
+        default_state_db_path()?.to_string_lossy().to_string(),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        let path = exe.with_file_name("machine_prelabels.jsonl");
+        if path.is_file() {
+            args.push("--machine-prelabels".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(args)
+}
+
+#[tauri::command]
+async fn desktop_load_result_coverage(
+    app: AppHandle,
+    project_id: String,
+    run_id: String,
+    kind: Option<String>,
+    sheet_id: Option<String>,
+    status_filter: Option<String>,
+    decision_filter: Option<String>,
+    search: Option<String>,
+    limit: u64,
+    offset: u64,
+) -> Result<Value, String> {
+    let mut args = coverage_args("load-result-coverage", project_id, run_id)?;
+    args.extend([format!("--limit={limit}"), format!("--offset={offset}")]);
+    push_optional_arg(&mut args, "--kind", kind);
+    push_optional_arg(&mut args, "--sheet-id", sheet_id);
+    push_optional_arg(&mut args, "--status-filter", status_filter);
+    push_optional_arg(&mut args, "--decision-filter", decision_filter);
+    if let Some(text) = search.filter(|s| !s.is_empty()) {
+        args.push(format!("--search={text}"));
+    }
+    run_sidecar_json_async(app, args).await
+}
+
+#[tauri::command]
+async fn desktop_load_coverage_detail(
+    app: AppHandle,
+    project_id: String,
+    run_id: String,
+    item_id: String,
+    alternative_search: Option<String>,
+) -> Result<Value, String> {
+    let mut args = coverage_args("load-coverage-detail", project_id, run_id)?;
+    args.push(format!("--item-id={item_id}"));
+    if let Some(text) = alternative_search.filter(|s| !s.is_empty()) {
+        args.push(format!("--alternative-search={text}"));
+    }
+    run_sidecar_json_async(app, args).await
+}
+
+#[tauri::command]
+async fn desktop_set_coverage_decision(
+    app: AppHandle,
+    project_id: String,
+    run_id: String,
+    item_id: String,
+    action: String,
+    contact: Option<String>,
+    alternative_id: Option<String>,
+    note: Option<String>,
+) -> Result<Value, String> {
+    let mut args = coverage_args("set-coverage-decision", project_id, run_id)?;
+    args.extend([format!("--item-id={item_id}"), format!("--action={action}")]);
+    push_optional_arg(&mut args, "--contact", contact);
+    push_optional_arg(&mut args, "--alternative-id", alternative_id);
+    if let Some(text) = note.filter(|s| !s.is_empty()) {
+        args.push(format!("--note={text}"));
+    }
+    run_sidecar_json_async(app, args).await
+}
+
+#[tauri::command]
+async fn desktop_export_coverage_learning(
+    app: AppHandle,
+    project_id: String,
+    run_id: String,
+) -> Result<Value, String> {
+    let args = coverage_args("export-coverage-learning", project_id, run_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("JSON", &["json"])
+            .set_file_name("coverage-learning.json")
+            .blocking_save_file()
+        else {
+            return Ok(Value::Null);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            return Err("请选择 .json 文件。".to_string());
+        }
+        let payload = run_sidecar_json_owned(&app, args)?;
+        let bytes = serde_json::to_vec_pretty(&payload).map_err(|error| error.to_string())?;
+        fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        Ok(json!({"path": path, "counts": payload["counts"]}))
+    })
+    .await
+    .map_err(|error| format!("Coverage export failed: {error}"))?
 }
 
 /// Deletes several project records in one sidecar call. The sidecar takes the
@@ -1863,6 +1980,10 @@ fn main() {
             desktop_load_result_summary,
             desktop_load_result_issues,
             desktop_load_result_diagnostics,
+            desktop_load_result_coverage,
+            desktop_load_coverage_detail,
+            desktop_set_coverage_decision,
+            desktop_export_coverage_learning,
             desktop_load_result_issue_detail,
             desktop_cancel_result_load,
             desktop_register_preview_session,

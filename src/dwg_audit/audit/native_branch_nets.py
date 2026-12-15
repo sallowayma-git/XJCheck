@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 
 from dwg_audit.audit.superworks_wire_walk import WALK_POINT_TOL, point_segment_distance
+from dwg_audit.extract.superworks_semantics import PART_MARKER_GEOMETRY_TOL
 
 
 def _scope(row):
@@ -54,7 +55,8 @@ class _SchematicGeometry:
                 self.lines[row["line_id"]] = segment
                 self.line_id_by_handle[handle] = row["line_id"]
         self.dots = [(row["handle"], (row["x"], row["y"])) for row in dots
-                     if row.get("handle") and all(isinstance(row.get(k), (int, float))
+                     if (_values(row.get("validation")) or {}).get("visible_planar") is not False
+                     and row.get("handle") and all(isinstance(row.get(k), (int, float))
                                                   and math.isfinite(row[k]) for k in ("x", "y"))]
 
     def contacts(self, row):
@@ -75,7 +77,7 @@ class _SchematicGeometry:
                 contacts.add(line)
         return contacts
 
-    def predecessors(self, seed):
+    def predecessors(self, seed, *, tolerance=PART_MARKER_GEOMETRY_TOL):
         """Follow coincident wire ends and explicitly marked interior junctions."""
         ends = sorted((point, line) for line, segment in self.lines.items()
                       for point in (segment[:2], segment[2:]))
@@ -83,7 +85,7 @@ class _SchematicGeometry:
         dot_edges = defaultdict(list)
         for handle, point in self.dots:
             joined = [line for line, segment in self.lines.items()
-                      if point_segment_distance(point, segment) <= WALK_POINT_TOL]
+                      if point_segment_distance(point, segment) <= tolerance]
             for line in joined:
                 dot_edges[line].extend((neighbor, handle) for neighbor in joined if neighbor != line)
         queue = deque([seed])
@@ -93,10 +95,10 @@ class _SchematicGeometry:
             neighbors = list(dot_edges.get(current, ()))
             segment = self.lines[current]
             for point in (segment[:2], segment[2:]):
-                begin = bisect_left(xs, point[0] - WALK_POINT_TOL)
-                end = bisect_right(xs, point[0] + WALK_POINT_TOL)
+                begin = bisect_left(xs, point[0] - tolerance)
+                end = bisect_right(xs, point[0] + tolerance)
                 neighbors.extend((line, None) for other, line in ends[begin:end]
-                                 if math.dist(point, other) <= WALK_POINT_TOL)
+                                 if math.dist(point, other) <= tolerance)
             for line, handle in sorted(neighbors, key=lambda item: (item[0], item[1] or "")):
                 if line not in links:
                     links[line] = (current, handle)
@@ -148,8 +150,10 @@ def _path(links, line):
 class NativeBranchNetEvidence:
     """Cross-view comparison facts reconstructed from the audit's existing findings."""
 
-    def __init__(self, lines, ports, dots, routes, groups):
+    def __init__(self, lines, ports, dots, routes, groups, *, pointers=()):
+        self.pointers = pointers
         self._lines = defaultdict(list)
+        self._component_lines = defaultdict(list)
         self._ports = defaultdict(list)
         self._dots = defaultdict(list)
         self._routes = defaultdict(list)
@@ -157,12 +161,35 @@ class NativeBranchNetEvidence:
         self._groups = {(group.file_id, group.sheet_id, group.line_group_id): group.member_line_ids
                         for group in groups}
         for row in lines:
-            if (row.get("dxf_visible") is True and not row.get("source_block_name")
-                    and str(row.get("layer") or "").upper() == "CONNECT"):
+            if row.get("dxf_visible") is not True or row.get("source_block_name"):
+                continue
+            connect = str(row.get("layer") or "").upper() == "CONNECT"
+            if connect:
                 self._lines[_scope(row)].append(row)
+            if row.get("source_entity_type") == "LINE" and (connect or row.get("native_wire_style")):
+                self._component_lines[_scope(row)].append(row)
         for source, target in ((ports, self._ports), (dots, self._dots), (routes, self._routes)):
             for row in source:
                 target[_scope(row)].append(row)
+
+    def component_routes(self):
+        from dwg_audit.audit.native_component_nets import current_trace
+        geometries = {}
+        for rows in self._routes.values():
+            for row in rows:
+                proof = _values(row.get("component_net_json"))
+                scope = _scope(row)
+                if (not isinstance(proof, dict) or proof.get("record_id") != row.get("record_id")
+                        or proof.get("source_handle") != row.get("source_handle")
+                        or (proof.get("file_id"), proof.get("sheet_id")) != scope
+                        or not proof.get("declared_sites")):
+                    continue
+                if scope not in geometries:
+                    dots = [d for d in self._dots[scope] if (_values(d.get("validation")) or {}).get("visible_planar")]
+                    geometries[scope] = _SchematicGeometry(self._component_lines[scope], self._ports[scope], dots)
+                if not proof.get("reason") and not current_trace(geometries[scope], proof, row):
+                    proof = dict(proof, reason="branch_facts_changed")
+                yield proof
 
     def _sheet(self, pair):
         key = pair.file_id, pair.sheet_id

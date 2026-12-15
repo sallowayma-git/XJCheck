@@ -1634,9 +1634,14 @@ def _shadow_closed_tall_polyline_enclosure_ordinary_pairs(
         }
         if not enclosure_candidates:
             continue
-        enclosures = list(enclosure_candidates.values())
+        # A group may contain edges from several almost coincident frames.
+        # A stable parent supplies display coordinates only. Every parent must
+        # support the same decision before we can set an electrical claim aside.
+        enclosures = [enclosure_candidates[key] for key in sorted(enclosure_candidates)]
         reference = enclosures[0]
-        if any(not _equivalent_polyline_bbox(reference, enclosure) for enclosure in enclosures[1:]):
+        if not _equivalent_polyline_bounds(enclosures):
+            continue
+        if any(item["device_authority"] != reference["device_authority"] for item in enclosures[1:]):
             continue
         if len({str(enclosure["layer"]) for enclosure in enclosures}) != 1:
             continue
@@ -1660,6 +1665,7 @@ def _shadow_closed_tall_polyline_enclosure_ordinary_pairs(
         )
         group_enclosures[group.line_group_id] = {
             **reference,
+            "frames": enclosures,
             "parent_handles": sorted(str(key[2]) for key in enclosure_candidates),
             "parent_keys": sorted(enclosure_candidates),
             "member_line_ids": sorted(enclosure_member_ids),
@@ -1707,16 +1713,15 @@ def _shadow_closed_tall_polyline_enclosure_ordinary_pairs(
                     **repeated_claim,
                 }
             else:
-                primary = _unique_nearby_connect_claim(
-                    pair,
-                    enclosure,
-                    pairs,
-                    group_by_id,
-                    line_by_id,
-                    text_by_id,
-                )
-                if primary is None:
+                matches = [
+                    _unique_nearby_connect_claim(pair, frame, pairs, group_by_id, line_by_id, text_by_id)
+                    for frame in enclosure["frames"]
+                ]
+                first = matches[0]
+                if first is None or any(match is None or match[0] is not first[0] for match in matches[1:]):
                     continue
+                primary, metrics = first
+                primary.evidence.setdefault("auxiliary_enclosure_matches", []).append(metrics)
                 pair.evidence["ordinary_pair_shadow_reason"] = "closed_polyline_duplicate_enclosure_edge"
                 pair.evidence["closed_polyline_enclosure"] = {
                     "parent_handles": enclosure["parent_handles"],
@@ -2077,23 +2082,18 @@ def _extract_explicit_external_device_lead_pairs(
     return result
 
 
-def _equivalent_polyline_bbox(left: dict[str, object], right: dict[str, object]) -> bool:
-    """Treat duplicate parent polylines as one frame only at CAD precision."""
-
-    tolerance = 0.25
+def _equivalent_polyline_bounds(enclosures: list[dict[str, object]]) -> bool:
+    """Check the whole spread so a middle frame cannot bridge two distinct boxes."""
+    if not enclosures:
+        return False
     try:
-        coordinates = [
-            (float(left[key]), float(right[key]))
-            for key in ("min_x", "min_y", "max_x", "max_y")
-        ]
+        for key in ("min_x", "min_y", "max_x", "max_y"):
+            values = [float(frame[key]) for frame in enclosures]
+            if not all(map(math.isfinite, values)) or max(values) - min(values) > 0.25:
+                return False
     except (KeyError, TypeError, ValueError):
         return False
-    return all(
-        math.isfinite(left_value)
-        and math.isfinite(right_value)
-        and abs(left_value - right_value) <= tolerance
-        for left_value, right_value in coordinates
-    )
+    return True
 
 
 def _repeated_closed_polyline_edge_evidence(
@@ -2308,11 +2308,12 @@ def _unique_nearby_connect_claim(
     group_by_id: dict[str, LineGroup],
     line_by_id: dict[str, LineEntity],
     text_by_id: dict[str, TextItem],
-) -> Pair | None:
+) -> tuple[Pair, dict[str, object]] | None:
+    """Return the unique match without annotating it until all frames agree."""
     claims = _pair_claims(frame_pair)
     if not claims:
         return None
-    matching: list[tuple[Pair, float, float]] = []
+    matching: list[tuple[Pair, float, float, float]] = []
     for candidate in pairs:
         if candidate is frame_pair or candidate.pair_kind != "ordinary_pair":
             continue
@@ -2364,19 +2365,16 @@ def _unique_nearby_connect_claim(
         y_tolerance = min(3.25, max(1.5, 1.25 * max(heights)))
         if frame_y_delta > y_tolerance:
             continue
-        matching.append((candidate, overlap_ratio, frame_y_delta))
+        matching.append((candidate, overlap_ratio, span_ratio, frame_y_delta))
     if len(matching) != 1:
         return None
-    primary, overlap_ratio, frame_y_delta = matching[0]
-    primary.evidence.setdefault("auxiliary_enclosure_matches", []).append(
-        {
-            "frame_pair_id": frame_pair.pair_id,
-            "overlap_ratio": round(overlap_ratio, 4),
-            "span_ratio": round(span_ratio, 4),
-            "y_delta": round(frame_y_delta, 4),
-        }
-    )
-    return primary
+    primary, overlap_ratio, span_ratio, frame_y_delta = matching[0]
+    return primary, {
+        "frame_pair_id": frame_pair.pair_id,
+        "overlap_ratio": round(overlap_ratio, 4),
+        "span_ratio": round(span_ratio, 4),
+        "y_delta": round(frame_y_delta, 4),
+    }
 
 
 def _closed_tall_polyline_enclosure(

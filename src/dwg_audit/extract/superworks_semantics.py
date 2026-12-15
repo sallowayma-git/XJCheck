@@ -134,14 +134,20 @@ class SuperworksData:
     # never enter ports or symbols; only device-internal links read their TERMPOINT ends.
     unregistered_symb2: list[dict[str, Any]] = field(default_factory=list)
     cross_page_native_inserts: list[dict[str, Any]] = field(default_factory=list)
+    # Raw, instance-scoped references. A missing or zero LABEL does not erase a TERMPOINT.
+    native_symbol_refs: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    device_frames: list[dict[str, Any]] = field(default_factory=list)
+    nonplanar_lines: set[tuple[str, str]] = field(default_factory=set)
     # Model-space wire end points of the sheet: (file_id, wire handle) -> {wire_side: (x, y)}.
     wire_endpoints: dict[tuple[str, str], dict[int, tuple[float, float]]] = field(default_factory=dict)
 
     def extend(self, other):
         for name in ("symbols", "ports", "strip_rows", "part_instances", "connect_labels", "connect_dots",
                      "coverage_observations", "conflict_observations", "resolution_observations", "unregistered_symb2",
-                     "cross_page_native_inserts"):
+                     "cross_page_native_inserts", "device_frames"):
             getattr(self, name).extend(getattr(other, name))
+        self.native_symbol_refs.update(other.native_symbol_refs)
+        self.nonplanar_lines.update(other.nonplanar_lines)
         self.wire_endpoints.update(other.wire_endpoints)
         self.extraction_seconds += other.extraction_seconds
 
@@ -395,13 +401,109 @@ def _cross_page_native_insert(insert, world, grid, file_id, sheet_id, own_marker
     }
 
 
+def _visible_source(doc, entity):
+    if entity is None or entity.dxf.get("invisible", 0):
+        return False
+    layer = doc.layers.get(entity.dxf.layer) if doc.layers.has_entry(entity.dxf.layer) else None
+    return layer is None or not (layer.is_off() or layer.is_frozen())
+
+
+def _visible_text(doc, owner, ref):
+    if (not ref.get("resolved") or not ref.get("normalized")
+            or ref.get("height", 0) < INVISIBLE_TEXT_RAW_HEIGHT):
+        return False
+    text = doc.entitydb.get(ref.get("handle"))
+    return (text is not None and text.dxf.owner == owner.dxf.owner and _visible_source(doc, text)
+            and abs(entity_insert_wcs(text).z) <= PART_MARKER_GEOMETRY_TOL)
+
+
+def _raw_handles(entity, app):
+    return [str(tag.value) for tag in entity.get_xdata(app) if tag.code == 1005] if entity.has_xdata(app) else []
+
+
+def _native_symbol_refs(doc, insert, label, pin_texts, world, markers):
+    """Preserve explicit zero references and only admit reciprocal text on this instance."""
+    refs = _raw_handles(insert, "LD_SYMB2_LABEL")
+    state = "absent" if not refs else "zero" if refs == ["0"] else "invalid"
+    result = {"block_name": insert.dxf.name, "label_reference": state, "pin_texts": {}, "point_markers": [],
+              "pin_references": {},
+              "visible": insert.mcount == 1 and _visible_source(doc, insert)}
+    for marker in markers:
+        # The hidden port circle consists of two semicircles. Its centre is the
+        # midpoint of the diameter, even under mirrored/anisotropic INSERTs.
+        if (len(marker) == 2 and marker.dxf.invisible and marker.closed
+                and tuple(point[0] for point in marker.get_points("b")) in ((1., 1.), (-1., -1.))
+                and len(xvalues(marker, "LD_SYMB1LIB_TERMPOINT", 1000)) == 1
+                and all(abs(world.transform(p).z) <= PART_MARKER_GEOMETRY_TOL for p in marker.vertices_in_wcs())):
+            result["point_markers"].append(marker.dxf.handle)
+    if refs == [label.get("handle")] and _visible_text(doc, insert, label):
+        owners = xvalues(doc.entitydb.get(label["handle"]), "LD_SYMB2_LABEL", 1005)
+        if owners.count(insert.dxf.handle) == 1:
+            result.update(label_reference="reciprocal", label=label, shared_label=len(owners) > 1)
+            if _raw_handles(doc.entitydb.get(label["handle"]), "LD_SYMB2_LABEL") == [insert.dxf.handle]:
+                result["exclusive_label_handle"] = label["handle"]
+    for number, pin in pin_texts.items():
+        app = f"LD_SYMB2_TERM_TEXT_{number}"
+        references = _raw_handles(insert, app)
+        result["pin_references"][number] = "zero" if references == ["0"] else "invalid"
+        if (number and pin.get("reciprocal_ok") and _visible_text(doc, insert, pin)
+                and references == [pin["handle"]]
+                and xvalues(doc.entitydb.get(pin["handle"]), app, 1005) == [insert.dxf.handle]):
+            result["pin_texts"][number] = pin
+            result["pin_references"][number] = "reciprocal"
+    return result
+
+
+def _group_handles(entity, suffix):
+    # Some producers include a space in the application name.
+    return [handle for app in (entity.xdata.data if entity is not None and entity.xdata else ())
+            if "".join(app.split()).upper() == "LD_GROUPPARTXRECT_" + suffix
+            for handle in xvalues(entity, app, 1005)]
+
+
+def _device_frames(doc, file_id, sheet_id):
+    for entity in doc.modelspace():
+        if entity.dxftype() != "LWPOLYLINE" or not entity.xdata:
+            continue
+        handles = _group_handles(entity, "TEXT")
+        if len(handles) != 1 or not _visible_source(doc, entity) or entity.has_arc:
+            continue
+        label = text_ref(doc, handles[0])
+        if (not _visible_text(doc, entity, label)
+                or _group_handles(doc.entitydb.get(handles[0]), "XRECT") != [entity.dxf.handle]):
+            continue
+        points = list(entity.vertices_in_wcs())
+        if not all(abs(p.z) <= PART_MARKER_GEOMETRY_TOL for p in points):
+            continue
+        vertices = [(float(p.x), float(p.y)) for p in points]
+        if len(vertices) == 5 and math.dist(vertices[0], vertices[-1]) <= 1e-8:
+            vertices.pop()
+        elif not entity.closed:
+            continue
+        if len(vertices) != 4 or len(set(vertices)) != 4:
+            continue
+        # Straight rectangular enclosure in WCS, including rotated rectangles.
+        if any(not math.isfinite(value) for point in vertices for value in point):
+            continue
+        sides = [(x1 - x0, y1 - y0) for (x0, y0), (x1, y1) in zip(vertices, vertices[1:] + vertices[:1])]
+        if any(math.hypot(*side) < 1e-8 for side in sides) or any(
+                abs(a[0] * b[0] + a[1] * b[1]) > 1e-7 * math.hypot(*a) * math.hypot(*b)
+                for a, b in zip(sides, sides[1:] + sides[:1])):
+            continue
+        yield {"file_id": file_id, "sheet_id": sheet_id, "handle": entity.dxf.handle,
+               "vertices": vertices, "label_handle": handles[0], "value": label["normalized"]}
+
+
 def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> SuperworksData:
     start = time.perf_counter()
     data = SuperworksData()
+    data.device_frames.extend(_device_frames(doc, file_id, sheet_id))
     grid = _wire_index(doc)
     for cell in grid.values():
         for handle, side, point in cell:
             data.wire_endpoints.setdefault((file_id, handle), {})[side] = (float(point.x), float(point.y))
+            if abs(point.z) > PART_MARKER_GEOMETRY_TOL:
+                data.nonplanar_lines.add((file_id, handle))
     page_index = {}
     block_markers = {}
 
@@ -458,14 +560,14 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                           "label_distance": distance, "stale_suspect": "stale_label_reference" in reasons}
             if not category and first(insert, "LD_SYMB2_LABEL", 1005):
                 data.unregistered_symb2.append(_unregistered_symb2(doc, insert, world, label, file_id, sheet_id, instance))
-            if not path and not category:
+            if not path:
                 name = insert.dxf.name
                 if name not in block_markers:
                     block_markers[name] = [
                         entity for entity in doc.blocks.get(name, ())
                         if entity.dxftype() == "LWPOLYLINE" and xvalues(entity, "LD_SYMB1LIB_TERMPOINT", 1000)
                     ]
-                if block_markers[name]:
+                if not category and block_markers[name]:
                     data.cross_page_native_inserts.append(
                         _cross_page_native_insert(insert, world, grid, file_id, sheet_id, block_markers[name])
                     )
@@ -477,6 +579,9 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                     pin = text_ref(doc, first(insert, app, 1005), transform)
                     pin["reciprocal_ok"] = insert.dxf.handle in xvalues(doc.entitydb.get(pin["handle"]), app, 1005)
                     pin_texts[number] = pin
+            if not path and (category or block_markers.get(insert.dxf.name)):
+                data.native_symbol_refs[file_id, sheet_id, insert.dxf.handle] = _native_symbol_refs(
+                    doc, insert, label, pin_texts, world, block_markers[insert.dxf.name])
             if category:
                 data.symbols.append(SwSymbolInstance(record_id=symbol_id, sheet_id=sheet_id, file_id=file_id,
                     insert_handle=insert.dxf.handle, instance_path=instance, block_name=insert.dxf.name, category=category,
@@ -491,7 +596,7 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                     pin = pin_texts.get(number, definition_pin or {})
                     if pin.get("resolved") and pin.get("reciprocal_ok") is True and not pin.get("resolution_method"):
                         pin["resolution_method"] = "instance_term_text"
-                    if category == "装置端子" and not pin.get("resolved"):
+                    if category == "装置端子" and not pin.get("resolved") and not pin.get("handle"):
                         # TERM_TEXT_n=0 is an unused display slot. A single, reciprocally
                         # referenced pin names this device-terminal instance, including its other contacts.
                         unique = {p.get("handle"):p for p in pin_texts.values() if p.get("resolved") and p.get("reciprocal_ok")}
@@ -613,7 +718,9 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
             if points:
                 center = sum(points, Vec3()) / len(points)
                 data.connect_dots.append(SwConnectDot(record_id=f"SWD:{file_id}:{e.dxf.handle}",sheet_id=sheet_id,file_id=file_id,
-                    handle=e.dxf.handle,x=float(center.x),y=float(center.y),raw_xdata=raw(e)))
+                    handle=e.dxf.handle,x=float(center.x),y=float(center.y),raw_xdata=raw(e),
+                    validation={"visible_planar": _visible_source(doc, e) and all(
+                        abs(p.z) <= PART_MARKER_GEOMETRY_TOL for p in points)}))
 
     _connect_labels(doc, data, sheet_id, file_id)
     line_claims = Counter(label.line_handle for label in data.connect_labels if label.line_handle)

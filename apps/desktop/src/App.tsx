@@ -15,6 +15,7 @@ import {
 import "./App.css"
 import logoUrl from "./assets/logo.png"
 import { AuditFlowDiagram, type AuditFlowDot, type AuditFlowCoverage } from "./components/AuditFlowDiagram"
+import { updateRanking, type RankingFlow } from "./lib/terminalRanker"
 import { ToastStack, type ToastItem } from "./components/ToastStack"
 import { desktopApi } from "./lib/desktopApi"
 import {
@@ -27,6 +28,7 @@ import {
   type ProjectDeleteSettlement,
 } from "./lib/projectDeletion"
 import { IssueInspector, type InspectorTechnicalRow } from "./components/IssueInspector"
+import { CoverageReview } from "./components/CoverageReview"
 import {
   cleanText,
   getIssueLocations,
@@ -156,6 +158,7 @@ type ProcessState = {
   completedProjects: RecentProject[]
   coverageByProject: Array<{ projectName: string; coverageRatio: number | null }>
   flowDots: AuditFlowDot[]
+  ranking: RankingFlow
   /** 按需分流页数；真实运行无逐页分流信息时为 null。 */
   routeCounts: { v1: number; v2: number } | null
 }
@@ -235,6 +238,7 @@ function App() {
     completedProjects: [],
     coverageByProject: [],
     flowDots: [],
+    ranking: {},
     routeCounts: desktopApi.isNative() ? null : { v1: 0, v2: 0 },
   })
   const processEventQueueRef = useRef<SidecarEvent[]>([])
@@ -246,6 +250,7 @@ function App() {
   const screenIntentGenerationRef = useRef(createRequestGeneration())
   const [uiScale, setUiScale] = useState<number>(loadUiScale)
   const [previewMode, setPreviewMode] = useState<PreviewMode>(loadPreviewMode)
+  const [coverageOpen, setCoverageOpen] = useState(false)
   const [settings, setSettings] = useState<DesktopSettings>(loadSettings)
   const [settingsSnapshot, setSettingsSnapshot] = useState<DesktopSettings | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -289,6 +294,7 @@ function App() {
   }
 
   function navigateToScreen(nextScreen: Screen): void {
+    setCoverageOpen(false)
     if (shouldInvalidateScreenIntent(screen, nextScreen)) {
       invalidateRequests(screenIntentGenerationRef.current)
     }
@@ -813,6 +819,10 @@ function App() {
 
         if (event.event === "run_started") {
           nextState.sessionId = event.session_id
+          nextState.ranking = {}
+        }
+        if (event.event === "ranker_started" || event.event === "ranker_finished") {
+          nextState.ranking = updateRanking(nextState.ranking, event)
         }
 
         if (event.event === "project_started") {
@@ -1093,6 +1103,7 @@ function App() {
       completedProjects: [],
       coverageByProject: [],
       flowDots: [],
+      ranking: {},
       routeCounts: desktopApi.isNative() ? null : { v1: 0, v2: 0 },
     })
 
@@ -1831,7 +1842,10 @@ function App() {
                       <tr>
                         <td colSpan={5}>
                           <div className="empty-state">
-                            {isAnalyzing ? "正在识别图纸，发现问题后会显示在这里。" : "开始校验后，发现的问题会实时出现在这里。"}
+                            {isAnalyzing ? "正在识别图纸，发现问题后会显示在这里。"
+                              : processState.analysisIncomplete || processState.failureMessage ? "校验未完整结束，请查看运行提示。"
+                              : processState.progressRatio >= 1 ? "本次未列出接线问题。可在“识别覆盖”中查看候选与排序建议。"
+                              : "开始校验后，发现的问题会实时出现在这里。"}
                           </div>
                         </td>
                       </tr>
@@ -1866,6 +1880,7 @@ function App() {
               routeCounts={processState.routeCounts}
               totalIssues={processState.totalIssueCount}
               coverageByProject={flowCoverage}
+              ranking={processState.ranking}
               activeStage={processState.activeStage}
               isAnalyzing={isAnalyzing}
               isComplete={!isAnalyzing && processState.progressRatio >= 1}
@@ -1876,6 +1891,17 @@ function App() {
 
         {screen === "result" && (
           <section className="result-layout">
+            {coverageOpen && result && (
+              <CoverageReview
+                key={result.run.run_id}
+                projectId={result.run.project_id}
+                runId={result.run.run_id}
+                clientSessionId={previewClientSessionId}
+                clientSessionEpoch={previewClientSessionEpoch}
+                previewMode={previewMode}
+                onClose={() => setCoverageOpen(false)}
+              />
+            )}
             {result?.run.metadata?.clean_conclusion_allowed === false && (
               <div className="panel" role="status">
                 <strong>分析未完成</strong>
@@ -2064,6 +2090,14 @@ function App() {
                   </span>
                 ) : null}
                 </div>
+                <button
+                  type="button"
+                  className="primary-button tb-small-button"
+                  disabled={!result?.run.run_id}
+                  onClick={() => setCoverageOpen(true)}
+                >
+                  识别覆盖
+                </button>
                 <button
                   type="button"
                   className="ghost-button tb-small-button tb-toggle"
@@ -2584,6 +2618,14 @@ function formatSidecarLog(event: SidecarEvent): string {
       return `[${stamp}] 正在处理项目`
     case "project_artifacts_ready":
       return `[${stamp}] 图纸数据已准备就绪`
+    case "ranker_started":
+      return `[${stamp}] 本地神经网络正在对端子附近的文字排序`
+    case "ranker_finished": {
+      const r = event.summary
+      return r.status === "unavailable"
+        ? `[${stamp}] 排序模型不可用，接线校验照常进行`
+        : `[${stamp}] 文字排序 ${r.ranked} 组 · 与原生引用分歧 ${r.different} 组 · 附近未找到引用文字 ${r.missing_target ?? 0} 组 · ${r.elapsed_ms} ms`
+    }
     case "progress":
       return `[${stamp}] ${labelStage(event.stage)} · ${summarizeProgress(event)}`
     case "page_started":
