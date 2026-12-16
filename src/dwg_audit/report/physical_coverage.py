@@ -4,6 +4,7 @@ import gzip
 import json
 
 from dwg_audit.audit.physical_coverage import build_physical_coverage
+from dwg_audit.candidate_decision import assess_candidates
 from dwg_audit.terminal_label_ranker import compare_terminal_labels
 
 
@@ -16,12 +17,13 @@ def write_physical_coverage(artifacts, findings_dir, *, sw_audit, config, page_c
         artifacts, config=config, page_classifications=page_classifications,
         cross_page=cross_page, device_internal=device_internal,
     )
-    # The inventory and audit inputs are complete before this optional side
-    # branch. Its only outputs are coverage hints and a desktop status event.
+    # Prepare local recommendations only. A completed project audit and
+    # current human decisions are checked when opening the desktop queue.
     project_id = coverage.summary["project_id"]
     if event_sink is not None:
         event_sink.emit("ranker_started", project_id=project_id)
     ranking = compare_terminal_labels(artifacts, coverage)
+    ranking["lead_checks"] = assess_candidates(artifacts, coverage)
     coverage.summary["neural_ranker"] = ranking
     if event_sink is not None:
         event_sink.emit("ranker_finished", project_id=project_id, summary=ranking)

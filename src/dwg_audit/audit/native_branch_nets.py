@@ -77,8 +77,8 @@ class _SchematicGeometry:
                 contacts.add(line)
         return contacts
 
-    def predecessors(self, seed, *, tolerance=PART_MARKER_GEOMETRY_TOL):
-        """Follow coincident wire ends and explicitly marked interior junctions."""
+    def neighbors(self, *, tolerance=PART_MARKER_GEOMETRY_TOL):
+        """Index a page once for repeated independent lead checks."""
         ends = sorted((point, line) for line, segment in self.lines.items()
                       for point in (segment[:2], segment[2:]))
         xs = [point[0] for point, _ in ends]
@@ -88,10 +88,7 @@ class _SchematicGeometry:
                       if point_segment_distance(point, segment) <= tolerance]
             for line in joined:
                 dot_edges[line].extend((neighbor, handle) for neighbor in joined if neighbor != line)
-        queue = deque([seed])
-        links = {seed: (None, None)}
-        while queue:
-            current = queue.popleft()
+        def connected(current):
             neighbors = list(dot_edges.get(current, ()))
             segment = self.lines[current]
             for point in (segment[:2], segment[2:]):
@@ -99,7 +96,18 @@ class _SchematicGeometry:
                 end = bisect_right(xs, point[0] + tolerance)
                 neighbors.extend((line, None) for other, line in ends[begin:end]
                                  if math.dist(point, other) <= tolerance)
-            for line, handle in sorted(neighbors, key=lambda item: (item[0], item[1] or "")):
+            return sorted(neighbors, key=lambda item: (item[0], item[1] or ""))
+
+        return connected
+
+    def predecessors(self, seed, *, tolerance=PART_MARKER_GEOMETRY_TOL, neighbors=None):
+        """Follow coincident wire ends and explicitly marked interior junctions."""
+        connected = neighbors or self.neighbors(tolerance=tolerance)
+        queue = deque([seed])
+        links = {seed: (None, None)}
+        while queue:
+            current = queue.popleft()
+            for line, handle in connected(current):
                 if line not in links:
                     links[line] = (current, handle)
                     queue.append(line)

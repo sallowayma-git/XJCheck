@@ -51,6 +51,12 @@
 .cov-dialog > header > strong { font-size: 1.15rem; margin-right: 8px; }
 .cov-id { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .cov-summary { gap: 6px 20px; background: var(--surface-1); }
+.cov-tasks { background: var(--surface-1); }
+.cov-tasks strong { margin-right: 6px; }
+.cov-metrics { overflow-y: auto; max-height: 34vh; flex-shrink: 0; }
+.cov-metrics > summary { padding: 6px 12px; border-bottom: 1px solid var(--border); }
+.cov-model-details { margin: 8px 0; }
+.cov-list .cov-reason { color: var(--accent-active); }
 .cov-rank-overview { display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .cov-rank-info[open] { line-height: 1.65; }
 .cov-rank-info > div { font-size: .94em; color: var(--text-secondary); }

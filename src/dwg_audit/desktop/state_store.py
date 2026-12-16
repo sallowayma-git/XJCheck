@@ -499,6 +499,9 @@ class DesktopStateStore:
                 (row["run_id"],),
             ).fetchone()
             issue_metadata = self._load_issue_metadata_conn(conn, run_id=row["run_id"])
+            if json.loads(row["metadata_json"] or "{}").get("coverage_available"):
+                review = coverage_review.CoverageReview(conn, project_id, row["run_id"])
+                issue_metadata["candidate_summary"] = review.candidate_summary()
         run = _row_to_run(row)
         run["issue_count"] = int(issue_metadata["issue_stats"]["total"])
         return {

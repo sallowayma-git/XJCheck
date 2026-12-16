@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { desktopApi } from "../lib/desktopApi"
 import { resolveSheetName } from "../lib/issueLocations"
 import {
   actionLabels, contactLabels, coordinateText, coverageLabels, initialCoverageQuery, itemName, reasonLabels,
   bindingLabels, contactRoleName, coverageFilter, machineItemLabel, machineLabels,
+  candidateViews, defaultReviewQuery, reviewReasons,
   type CoveragePage, type CoverageRun, type CoverageQuery, type CoverageDetail, type CoverageItem,
   type CoverageSheet, type Decision, type Alternative, type ContactRole,
 } from "../lib/coverage"
@@ -13,6 +14,7 @@ import { MachineProposal } from "./MachineProposal"
 import "./CoverageReview.css"
 
 type Props = CoverageRun & Pick<LocationPreviewPaneProps, "clientSessionId" | "clientSessionEpoch" | "previewMode"> & {
+  onSummary: (summary: NonNullable<CoveragePage["candidate_summary"]>) => void
   onClose: () => void
 }
 
@@ -45,8 +47,9 @@ function CoverageSummary({ page, blocked, select }: { page: CoveragePage; blocke
         {rank.status === "unavailable" ? <span>端侧神经网络本次未能运行，接线校验不受影响</span> : <>
           <details className="cov-rank-info">
             <summary><strong>端侧神经网络</strong>　文字排序 {rank.ranked} 组 · 与原生引用一致 {rank.agreed} 组</summary>
-            <div>{rank.version} · 本机 CPU · {rank.features} 项输入 → 隐藏层 {rank.hidden} 个单元 → 1 个排序分数 · {rank.elapsed_ms} ms</div>
-            <div>训练依据为 CAD 双向引用。模型按文字位置、引线方向和字符形态排序，不补写工程号。</div>
+            <div>文字模型 {rank.version} · 本机 CPU · {rank.features} 项输入 → 隐藏层 {rank.hidden} 个单元 → 1 个排序分数 · {rank.elapsed_ms} ms</div>
+            <div>文字模型用 CAD 双向引用训练，按文字位置、引线方向和字符形态排序，不补写工程号。</div>
+            {rank.lead_checks?.lead_version && <div>方向模型 {rank.lead_checks.lead_version} 用原生接线记录训练。它根据引线方向和周边针脚布局选择接点，再与图上实际落点核对。</div>}
             {rank.physical_anchors != null && <>
               <div>原生端口 {rank.terminal_ports} 个，其中 {rank.physical_anchors} 个与引线精确对应，{rank.no_reference} 个精确接点缺可用文字引用。</div>
               <div>模型同时比较文字对齐点、图块位置和相邻针脚布局。已排序组中，{rank.dense} 组有至少 3 个候选，{rank.multi_lead} 组有多条引线。</div>
@@ -87,7 +90,7 @@ function CoverageSummary({ page, blocked, select }: { page: CoveragePage; blocke
             <button className="ghost-button" disabled={blocked} onClick={() => select("ranker_difference")}>
               查看分歧和未定位 {rank.review_items ?? rank.different + (rank.missing_target ?? 0)}
             </button>}
-          <span className="muted">仅供复核</span>
+          {rank.lead_checks?.lead_version && <span>方向核对 · {rank.lead_checks.lead_version}</span>}
         </>}
       </div>}
       <span className="muted">分母为审核范围内有接触或导线证据的对象。候选单列，覆盖率不代表召回率。</span>
@@ -106,6 +109,45 @@ const pinReasons: Record<string, string> = {
   other_record_unverified: "另一侧的原生接线记录未能核实",
   other_device_unverified: "另一侧的设备或端子号未能核实",
   same_terminal_instance: "另一侧指向同一个端子实例",
+}
+
+const reasonName = (code?: string) => code && (reviewReasons[code] || pinReasons[code]) || "需要核对原图"
+
+type OpenRelated = (kind: string, itemId: string) => void
+
+function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; openRelated: OpenRelated; locked: boolean }) {
+  if (item.coverage_status !== "candidate") return null
+  const result = item.candidate_decision
+  const trace = item.lead_trace
+  const automatic = result?.status === "automatic" && !item.decision
+  return <div className={automatic ? "cov-rank-hint" : "cov-clue"}>
+    <strong>{result?.reason === "human_conflict" ? "相关人工意见需要核对" : item.decision ? "已记录人工意见" : automatic ? "自动核实 · 无需操作" : "请核对"}</strong>
+    <div>{item.decision ? decisionText(item.decision) : reasonName(result?.reason ?? "trace_unavailable")}</div>
+    {result?.conflicting_items?.map(other => <div key={other.item_id}>
+      <button className="ghost-button" disabled={locked} onClick={() => openRelated(other.kind, other.item_id)}>
+        查看{other.kind === "wire" ? "线段" : "端口"} {other.handle} · {decisionText(other)}
+      </button>
+    </div>)}
+    {result?.issue_ids?.length ? <div>关联问题 {result.issue_ids.join("、")}</div> : null}
+    {trace?.open_references?.map((ref, i) => <div key={i}>
+      {ref.sheet_id} · 端子表 {ref.name}（行 {ref.row}）{ref.reason === "source_reference_unverified"
+        ? "的表头或引用来源未核实。" : "的引用与当前接点未能完整互证。"}
+    </div>)}
+    {trace?.gap && <div>导线 {trace.gap.wire_handle} 的线端与原生记录所指的 {trace.gap.registered} 相距 {trace.gap.distance} 个绘图单位。请查看是否存在间隙。</div>}
+    {trace?.gap?.same_offset && <div>同一符号的另一接点相对导线 {trace.gap.same_offset.wire_handle} 也偏移了相同距离和方向（X {trace.gap.same_offset.dx}，Y {trace.gap.same_offset.dy}）。请核对符号位置，程序未自动接通。</div>}
+    {trace?.status === "verified" && <>
+      <div>{trace.device?.value && `设备 ${trace.device.value} · `}{item.pin_binding?.component?.identity || `本地针脚 ${item.pin_binding?.local_number}`} → <strong>{trace.peer?.identity}</strong></div>
+      <div>引线 {trace.path?.map(step => step.handle).join(" → ")}{trace.source_handle && ` · 原生记录 ${trace.source_handle}`}</div>
+      {trace.witness_handle && <div>此线没有独立接线记录。图面两端均落在针脚上，另有导线 {trace.witness_handle} 的原生记录和 {trace.witness_sheet} 的跨页引用指向同一接点。</div>}
+      {trace.strip_pointer && <div>{trace.strip_pointer.sheet_id} 端子表 {trace.strip_pointer.name}（行 {trace.strip_pointer.row}）也回指这个针脚。</div>}
+      {trace.path?.some(step => step.junction) && <div>经过图上接点 {trace.path.filter(s => s.junction).map(s => s.junction).join("、")}</div>}
+      {result?.lead?.status === "agrees" && <div>方向模型在 {result.lead.size} 个候选中选中了实际接点。</div>}
+      {result?.lead?.status === "single" && <div>引线方向只有一个候选接点，无需模型排序。</div>}
+      {result?.text === "agrees" && <div>文字模型首选与端子引用一致。</div>}
+      {result?.text === "single" && <div>附近仅有一处匹配的引用文字。</div>}
+      <small>{result?.scope === "internal_lead" ? "仅核实此实例的引线去向，局部针号不作工程号。" : "核实范围为图上的端口和引线。"}接线问题仍单独校验。</small>
+    </>}
+  </div>
 }
 
 function ContactEvidence({ role }: { role: ContactRole }) {
@@ -159,7 +201,7 @@ function RankingHint({ item }: { item: CoverageItem }) {
         <div>原生引用 {result.native}（{result.native_handle}）。模型无法区分这些候选，未选定编号。</div>
       </>
       : result.status === "single_reference"
-      ? <div>{result.symbol_display ? "图块文字" : "局部号"} <b>{result.native}</b>（{result.native_handle}）只有一个候选，未参与排序。</div>
+      ? <div>{result.symbol_display ? "图块文字" : result.local_pin ? "局部号" : "端子号"} <b>{result.native}</b>（{result.native_handle}）只有一个候选，未参与排序。</div>
       : <>
         <div>{result.size} 个候选 · 首选 <b>{result.top}</b>（{result.top_handle}）</div>
         {!!result.view_count && <div>同一端子的 {result.view_count} 个接点均能看到这组候选，按各接点评分的平均值排序。</div>}
@@ -169,7 +211,7 @@ function RankingHint({ item }: { item: CoverageItem }) {
         <div>原生引用 {result.native}（{result.native_handle}）· {result.agrees ? "首选一致" : `分歧，原生标注排第 ${result.native_rank}`}</div>
         {result.opposite_owner && <div>首选文字由同一根线的另一端 {result.opposite_owner} 引用，已保留本端原生记录。</div>}
       </>}
-    <small>{result.status === "ranked" && result.model + " · 本机运行，"}仅供复核，不改接线或编号。</small>
+    <small>{result.status === "ranked" && result.model + " · 本机运行，"}核对文字归属，保留原图接线和编号。</small>
   </section>
 }
 
@@ -188,7 +230,9 @@ function PinEvidence({ item }: { item: CoverageItem }) {
       ? `设备框 ${device.frame_handle} 与标签 ${device.label_handle} 双向引用`
       : `两端共同引用标签 ${device.label_handle}`}</div>}
     {component ? <div>本端工程号 <strong>{component.identity}</strong>　标签 {component.label_handle} · 触点文字 {component.pin_text_handle}</div>
-      : pin.local_number && <div>本端工程号待确认。图块针脚序号仅用于定位。</div>}
+      : pin.local_number && <div>{item.candidate_decision?.status === "automatic"
+        ? "本端使用图块实例和本地针号定位，不生成新的工程号。"
+        : "本端工程号待确认。图块针脚序号仅用于定位。"}</div>}
     {peer && <div>直连对端 <strong>{peer.identity || "工程号待确认"}</strong>　图块 {peer.insert_handle} · 针脚 {peer.local_number} · 标记 {peer.marker_handle}</div>}
     {route && <div>{route.status === "verified"
       ? `原生接线记录 ${route.source_handle} 指向${route.reference === "local" ? "本端" : "对端"}针脚，导线和对端标记吻合。`
@@ -204,7 +248,7 @@ function PinEvidence({ item }: { item: CoverageItem }) {
     {pin.peer_cross_checks?.map((row, i) => <div key={i}>
       {row.kind === "strip_reference" ? "端子排引用" : "对端另一个接点"} · {row.sheet_id} 记录 {row.other} 与 {peer?.identity} 的接线
     </div>)}
-    {pin.reason && <div>{pinReasons[pin.reason] || "接线依据不足"}</div>}
+    {pin.reason && item.lead_trace?.status !== "verified" && <div>{pinReasons[pin.reason] || "接线依据不足"}</div>}
   </div>
 }
 
@@ -220,7 +264,7 @@ function Evidence({ item }: { item: CoverageItem }) {
       <PinEvidence item={item} />
       {native && <div>
         原始快照 · {native.marker_observed ? "已找到图块触点" : "未找到独立触点标记"} · 原有配对 {native.pairs.length} 条
-        {native.pairs.some(p => p.status === "review") && "（待复核）"} · 内部连接 {native.internal_links.length} 条
+        {native.pairs.some(p => p.status === "review") && "（原有配对需核对，独立于端口判断）"} · 内部连接 {native.internal_links.length} 条
       </div>}
       {contacts?.length ? <div>{item.kind === "port" ? "接触线段" : "关联端口"}　{contacts.join("、")}</div> : null}
       {item.relations?.length ? <div>关系　{item.relations.map(r => r.id + " · " + (r.class === "discarded" ? "配对未采用" : coverageLabels[r.class] || r.class)).join("、")}</div> : null}
@@ -254,8 +298,9 @@ function Learning({ detail }: { detail: CoverageDetail }) {
   )
 }
 
-function ReviewItem({ context, item, title, onSaved, lock }: {
+function ReviewItem({ context, item, title, onSaved, lock, openRelated }: {
   context: Props
+  openRelated: OpenRelated
   item: CoverageItem
   title: string
   onSaved: (result: CoverageDetail) => void
@@ -268,6 +313,7 @@ function ReviewItem({ context, item, title, onSaved, lock }: {
   const [alternatives, setAlternatives] = useState<Alternative[]>([])
   const [previewId, setPreviewId] = useState(item.item_id)
   const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState(false)
   const [error, setError] = useState("")
   const [retry, setRetry] = useState(0)
   const run = { projectId, runId }
@@ -276,6 +322,7 @@ function ReviewItem({ context, item, title, onSaved, lock }: {
   const port = item.kind === "port"
   const actions = { confirm: port ? "是端口" : "是导线", reject: port ? "不是端口" : "不是导线", duplicate: "已识别重复", correct: "纠正接线", uncertain: "存疑" } as const
   const dirty = draft !== item.decision
+  const automatic = !item.decision && item.candidate_decision?.status === "automatic"
 
   useEffect(() => {
     let stale = false
@@ -345,10 +392,21 @@ function ReviewItem({ context, item, title, onSaved, lock }: {
           {!detail && <button className="ghost-button" onClick={() => { setError(""); setRetry(retry + 1) }}>重试</button>}
         </p>}
         {!detail ? !error && "正在读取标注…" : <>
-          <RankingHint item={detail.item} />
-          {detail.item.machine_prelabel && <MachineProposal hint={detail.item.machine_prelabel} />}
-          <fieldset disabled={busy}>
-            <legend>人工标注 · {item.decision ? decisionText(item.decision) : "待判断"}</legend>
+          <CandidateCheck item={detail.item} openRelated={openRelated} locked={busy || dirty} />
+          {detail.item.candidate_decision ? <details className="cov-model-details">
+            <summary>查看模型和预标依据</summary>
+            <RankingHint item={detail.item} />
+            {detail.item.machine_prelabel && <MachineProposal hint={detail.item.machine_prelabel} />}
+          </details> : <>
+            <RankingHint item={detail.item} />
+            {detail.item.machine_prelabel && <MachineProposal hint={detail.item.machine_prelabel} />}
+          </>}
+          {automatic && <button className="ghost-button" disabled={dirty || busy}
+            aria-expanded={editing} onClick={() => setEditing(value => !value)}>
+            {editing ? "收起纠正表单" : "纠正自动核实结果"}
+          </button>}
+          {(!automatic || editing) && <fieldset disabled={busy}>
+            <legend>人工标注 · {item.decision ? decisionText(item.decision) : item.candidate_decision?.status === "automatic" ? "可选纠正" : "待判断"}</legend>
             <span className="muted">
               {port ? "先核对红圈处是否为端口。" : "先核对青色线段是否为导线。"}
               确认后可单独判断接线。若图中已记录同一对象，选“已识别重复”。
@@ -397,8 +455,8 @@ function ReviewItem({ context, item, title, onSaved, lock }: {
               {item.decision && !dirty && <button className="ghost-button" onClick={() => save({ action: "undo" })}>撤回标注</button>}
             </div>
             <span className="muted">{busy ? "正在处理…" : dirty ? "请保存或放弃修改后再切换对象。" : "标注保存在本机，原校验结果保持不变。"}</span>
-          </fieldset>
-          <Learning detail={detail} />
+          </fieldset>}
+          {(!automatic || editing || !!detail.history?.length) && <Learning detail={detail} />}
         </>}
       </div>
     </div>
@@ -409,7 +467,7 @@ function ReviewItem({ context, item, title, onSaved, lock }: {
 export function CoverageReview(props: Props) {
   const { projectId, runId, onClose } = props
   const dialog = useRef<HTMLDialogElement>(null)
-  const [query, setQuery] = useState(initialCoverageQuery)
+  const [query, setQuery] = useState(defaultReviewQuery)
   const [page, setPage] = useState<CoveragePage>()
   const [index, setIndex] = useState(0)
   const [locked, setLocked] = useState(false)
@@ -421,9 +479,12 @@ export function CoverageReview(props: Props) {
   const selected = page?.items[index]
   const machine = page?.machine_summary
   const machineQueue = query.decisionFilter.startsWith("machine_")
+  const candidateQueue = query.decisionFilter.startsWith("candidate_")
+  const queue = page?.candidate_summary
   const sheets = new Map(page?.sheets?.map(sheet => [sheet.sheet_id, sheet]))
   const label = (item: CoverageItem) => sheetName(sheets.get(item.sheet_id), item.sheet_id)
   const native = desktopApi.isNative()
+  const publishSummary = useEffectEvent(props.onSummary)
 
   useEffect(() => {
     const el = dialog.current!
@@ -444,6 +505,7 @@ export function CoverageReview(props: Props) {
           return
         }
         setPage(next)
+        if (next.candidate_summary) publishSummary(next.candidate_summary)
         setIndex(current => Math.max(0, Math.min(current, next.items.length - 1)))
         setLoading(false)
       }).catch(e => {
@@ -500,11 +562,30 @@ export function CoverageReview(props: Props) {
       {!native ? <div className="empty-state">请在桌面客户端打开本机校验记录，查看图纸并标注。</div>
         : page && !page.available ? <div className="empty-state">此批次未保存识别覆盖明细，请使用当前版本重新校验项目。</div>
         : <>
-          {page && <CoverageSummary page={page} blocked={blocked}
-            select={decisionFilter => filter({ ...initialCoverageQuery, decisionFilter })} />}
+          {queue && <fieldset className="cov-filters cov-tasks" disabled={blocked} aria-label="端口核对">
+            <strong>候选端口</strong>
+            {(Object.keys(candidateViews) as Array<keyof typeof candidateViews>).map(key =>
+              <button key={key} className="ghost-button" aria-pressed={query.decisionFilter === "candidate_" + key}
+                onClick={() => filter({ ...initialCoverageQuery, decisionFilter: "candidate_" + key })}>
+                {candidateViews[key]} {key === "all" ? queue.total : queue[key]}
+              </button>)}
+            <button className="ghost-button" aria-pressed={!query.decisionFilter && !query.statusFilter && !query.kind}
+              onClick={() => filter(initialCoverageQuery)}>全部观测</button>
+            <span className="muted">只核实图上端口和引线，正式告警单独保留</span>
+          </fieldset>}
+          {page && <details className="cov-metrics">
+            <summary>识别覆盖与模型详情{queue && queue.automatic > 0 &&
+              `　自动核实中含 ${queue.internal} 个内部针脚、${queue.path} 条多段路径`}</summary>
+            {queue && <div className="cov-summary">
+              <span>自动核实中，{queue.lead_expert} 项由方向模型核对，{queue.text_expert} 项由文字模型核对，范围有重叠。</span>
+              {Object.entries(queue.reasons).map(([key, n]) => <span key={key}>{reasonName(key)} {n} 项</span>)}
+            </div>}
+            <CoverageSummary page={page} blocked={blocked}
+              select={decisionFilter => filter({ ...initialCoverageQuery, decisionFilter })} />
+          </details>}
           {machine?.status === "invalid" && <div className="cov-notice">机器预标文件无法读取，仍可人工标注。</div>}
           {machine?.status === "unmatched" && <div className="cov-notice">机器预标与当前批次无匹配项，仍可人工标注。</div>}
-          {machine?.status === "ready" && <fieldset className="cov-filters" disabled={blocked} aria-label="项目机器预标">
+          {machine?.status === "ready" && !candidateQueue && <fieldset className="cov-filters" disabled={blocked} aria-label="项目机器预标">
             <strong>机器预标 · 项目匹配 {machine.matched}</strong>
             {(Object.keys(machineLabels) as (keyof typeof machineLabels)[]).map(key =>
               <button key={key} className={key === "unanimous_without_records" ? "ghost-button cov-subset" : "ghost-button"}
@@ -515,10 +596,6 @@ export function CoverageReview(props: Props) {
             <span className="muted">仅筛未标注和存疑项，冲突优先。{machine.stale > 0 && `已忽略未匹配的 ${machine.stale} 项。`}</span>
           </fieldset>}
           <fieldset className="cov-filters" disabled={blocked}>
-            <button className="ghost-button" aria-pressed={query.statusFilter === "candidate"}
-              onClick={() => filter({ ...initialCoverageQuery, kind: "port", statusFilter: "candidate" })}>
-              候选端口 {page?.summary?.ports?.status_counts.candidate ?? 0}
-            </button>
             <select aria-label="对象类型" value={query.kind} onChange={e => filter({
               kind: e.target.value, statusFilter: e.target.value === "wire" && query.statusFilter === "candidate" ? "" : query.statusFilter,
             })}>
@@ -531,7 +608,10 @@ export function CoverageReview(props: Props) {
               {Object.entries(coverageLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
             <select aria-label="标注状态" value={query.decisionFilter} onChange={e => filter({ decisionFilter: e.target.value })}>
-              <option value="">全部标注状态</option><option value="pending">待标注</option><option value="reviewed">已标注</option>
+              <option value="">全部标注状态</option><option value="pending">无人工标注</option><option value="reviewed">已标注</option>
+              <optgroup label="候选端口">
+                {Object.entries(candidateViews).map(([key, name]) => <option key={key} value={"candidate_" + key}>{name}</option>)}
+              </optgroup>
               <optgroup label="识别核对">
                 <option value="contact_role">已定位的开关触点</option>
                 <option value="ranker_difference">排序分歧或未定位</option>
@@ -553,22 +633,29 @@ export function CoverageReview(props: Props) {
               {Array.from(sheets.values()).map(s => <option key={s.sheet_id} value={s.sheet_id}>{sheetName(s, s.sheet_id)}</option>)}
             </select>
             <input aria-label="搜索对象" placeholder="搜索端子号、句柄或 ID" value={query.search} onChange={e => filter({ search: e.target.value })} />
-            <button className="ghost-button" onClick={() => filter(initialCoverageQuery)}>重置</button>
+            <button className="ghost-button" onClick={() => filter(defaultReviewQuery)}>重置</button>
           </fieldset>
           {error ? <div role="alert" className="cov-notice diagnostic-error">{error} <button className="ghost-button" onClick={() => setQuery({ ...query })}>重试</button></div>
             : loading ? <div className="empty-state" role="status">正在读取识别覆盖…</div>
-            : !selected || !page ? <div className="empty-state">没有符合条件的对象，可调整筛选。</div>
+            : !selected || !page ? <div className="empty-state">
+              {query.decisionFilter === "candidate_pending" && queue?.pending === 0
+                ? queue.total ? "候选端口已处理完。可抽查自动核实项，或返回查看接线问题。" : "本项目没有候选端口。可查看全部观测或返回接线问题。"
+                : "没有符合条件的对象，可调整筛选。"}
+            </div>
             : <div className="cov-main">
               <div className="cov-queue">
                 <div className="cov-row">
-                  <strong>{machineQueue ? `待复核 ${page.total} · 存疑 ${page.reviewed_count}` : `已标注 ${page.reviewed_count} / ${page.total}`}</strong>
+                  <strong>{candidateQueue ? `候选端口 ${page.total} 项` : machineQueue ? `待复核 ${page.total} · 存疑 ${page.reviewed_count}` : `已标注 ${page.reviewed_count} / ${page.total}`}</strong>
                   <span className="muted">筛选范围</span>
                 </div>
-                {!machineQueue && <progress aria-label="筛选范围标注进度" value={page.reviewed_count} max={page.total} />}
+                {!machineQueue && !candidateQueue && <progress aria-label="筛选范围标注进度" value={page.reviewed_count} max={page.total} />}
                 <div className="cov-list">
                   {page.items.map((item, i) => (
                     <button key={item.item_id} aria-current={index === i} disabled={blocked} onClick={() => { setNotice(""); setIndex(i) }}>
-                      <span>{query.offset + i + 1} · {item.machine_prelabel ? machineItemLabel(item.machine_prelabel) : coverageLabels[item.coverage_status] ?? item.coverage_status} · {item.decision ? actionLabels[item.decision.action] : "待标注"}</span>
+                      <span>{query.offset + i + 1} · {item.machine_prelabel && machineQueue ? machineItemLabel(item.machine_prelabel) : coverageLabels[item.coverage_status] ?? item.coverage_status} · {item.decision ? actionLabels[item.decision.action] : item.candidate_decision?.status === "automatic" ? "自动核实" : candidateQueue ? "待复核" : "无人工标注"}</span>
+                      {(!item.decision || item.candidate_decision?.reason === "human_conflict") && item.candidate_decision?.status === "review" && <span className="cov-reason" title={reasonName(item.candidate_decision.reason)}>
+                        {item.lead_trace?.gap ? `偏移 ${item.lead_trace.gap.distance} · 原生记录 ${item.lead_trace.gap.registered}` : reasonName(item.candidate_decision.reason)}
+                      </span>}
                       <strong title={itemName(item)}>{itemName(item)}</strong>
                       {item.pin_binding && <span>{bindingLabels[item.pin_binding.relation]}
                         {item.pin_binding.device && " · 所属设备 " + item.pin_binding.device.value}
@@ -599,6 +686,7 @@ export function CoverageReview(props: Props) {
                 </div>
               </div>
               <ReviewItem key={selected.item_id} context={props} title={label(selected)} item={selected} lock={setLocked}
+                openRelated={(kind, search) => filter({ ...initialCoverageQuery, kind, search, sheetId: selected.sheet_id })}
                 onSaved={next => {
                   setNotice((next.item.decision ? "已保存 · " : "已撤回 · ") + itemName(next.item))
                   setLoading(true)

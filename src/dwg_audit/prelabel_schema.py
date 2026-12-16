@@ -23,7 +23,7 @@ def _hash(value):
 
 def observed_item(item):
     """Discard model suggestions for evidence fingerprints and training examples."""
-    return {k: v for k, v in item.items() if k != "label_ranking"}
+    return {k: v for k, v in item.items() if k not in ("label_ranking", "lead_trace", "candidate_decision")}
 
 
 def physical_sample_hash(source_sha256, port):

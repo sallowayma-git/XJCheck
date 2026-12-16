@@ -11,6 +11,7 @@ import pytest
 
 from dwg_audit import pipeline
 from dwg_audit.audit.native_pin_binding import NativePinIndex
+from dwg_audit.candidate_decision import finalize
 from dwg_audit.extract.superworks_semantics import extract_superworks_semantics
 from dwg_audit.ingest.dwg_converter import _detect_odafc_exe, convert_source_files
 from dwg_audit.ingest.project_scanner import scan_project
@@ -114,13 +115,18 @@ def test_native_multi_end_uses_drawn_junction_and_independent_views(drawings, tm
     assert trace["local_number"] == "2" and trace["electrical_union_eligible"] is False
     assert all(r["reason"] is None for r in traces if r != trace)
     branches = [i for i in issues if i["rule_id"] == "R-CROSS-PAGE-CONFLICT"]
+    rows = read_physical_coverage(out / "findings", kind="port", status="candidate", reference="200CE")
+    candidate, = [r for r in rows if r["pin_binding"].get("local_number") == "2"]
+    meta = json.loads((out / "findings/findings.json").read_text(encoding="utf-8"))
+    run = dict(metadata=dict(meta, include_audit=True), status="completed", issue_count=len(issues))
+    result = finalize(candidate, run, issues, "test-source")
+    assert (result["status"] == "automatic") == (change == "original")
     if change == "original":
         assert not branches
         assert trace["reason"] is None and trace["component"]["identity"] == "ZJ1-8"
         assert set(trace["paths"]) == {"1n216", "1n219"}
         assert any(step["junction_handle"] in {"200DB", "200DC"} for step in trace["paths"]["1n219"])
-        rows = read_physical_coverage(out / "findings", kind="port", status="candidate", reference="200CE")
-        pin, = [r["pin_binding"] for r in rows if r["pin_binding"].get("local_number") == "2"]
+        pin = candidate["pin_binding"]
         assert pin["net"]["comparison"]["status"] == "confirmed"
         assert pin["peer"]["identity"] == "1n216"
         assert pin["net"]["comparison"]["row_target"] == "1n219"

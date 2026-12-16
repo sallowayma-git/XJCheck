@@ -41,18 +41,28 @@ def test_tauri_bundle_declares_sidecar_and_oda_resource_directories() -> None:
 
 
 def test_model_probe_checks_embedded_weights_and_inference(monkeypatch, capsys) -> None:
-    from dwg_audit import _terminal_weights
+    from dwg_audit import _lead_weights, _terminal_weights, terminal_lead_ranker
     from dwg_audit.desktop.sidecar_entry import main
     from dwg_audit.terminal_label_ranker import bundled_model, score
 
     monkeypatch.setattr(sys, "argv", ["dwg-audit-sidecar", "terminal-model-info"])
     main()
     model = bundled_model()
+    lead = terminal_lead_ranker.bundled_model()
     assert json.loads(capsys.readouterr().out) == {
         "version": model["version"],
         "sha256": _terminal_weights.SHA256,
         "probe": score(model, [0.5] * len(model["features"])),
+        "lead": {
+            "version": lead["version"],
+            "sha256": _lead_weights.SHA256,
+            "probe": score(lead, [0.5] * len(lead["features"])),
+        },
     }
+    with monkeypatch.context() as changed:
+        changed.setattr(_lead_weights, "MODEL", "{}")
+        with pytest.raises(ValueError, match="checksum"):
+            main()
     monkeypatch.setattr(_terminal_weights, "MODEL", "{}")
     with pytest.raises(ValueError, match="checksum"):
         main()

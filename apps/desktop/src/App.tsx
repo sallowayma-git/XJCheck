@@ -1844,7 +1844,7 @@ function App() {
                           <div className="empty-state">
                             {isAnalyzing ? "正在识别图纸，发现问题后会显示在这里。"
                               : processState.analysisIncomplete || processState.failureMessage ? "校验未完整结束，请查看运行提示。"
-                              : processState.progressRatio >= 1 ? "本次未列出接线问题。可在“识别覆盖”中查看候选与排序建议。"
+                              : processState.progressRatio >= 1 ? "本次未列出接线问题。“识别覆盖”中会单独列出仍需核对的端口。"
                               : "开始校验后，发现的问题会实时出现在这里。"}
                           </div>
                         </td>
@@ -1899,6 +1899,8 @@ function App() {
                 clientSessionId={previewClientSessionId}
                 clientSessionEpoch={previewClientSessionEpoch}
                 previewMode={previewMode}
+                onSummary={candidate_summary => setResultSummary(previous =>
+                  previous?.run.run_id === result.run.run_id ? { ...previous, candidate_summary } : previous)}
                 onClose={() => setCoverageOpen(false)}
               />
             )}
@@ -2095,8 +2097,11 @@ function App() {
                   className="primary-button tb-small-button"
                   disabled={!result?.run.run_id}
                   onClick={() => setCoverageOpen(true)}
+                  title={resultSummary?.candidate_summary
+                    ? `候选端口 ${resultSummary.candidate_summary.total} 个，自动核实 ${resultSummary.candidate_summary.automatic} 个，人工已处理 ${resultSummary.candidate_summary.human} 个`
+                    : "查看端口和导线的识别情况"}
                 >
-                  识别覆盖
+                  识别覆盖{!!resultSummary?.candidate_summary?.total && ` · 待核 ${resultSummary.candidate_summary.pending}`}
                 </button>
                 <button
                   type="button"
@@ -2619,12 +2624,12 @@ function formatSidecarLog(event: SidecarEvent): string {
     case "project_artifacts_ready":
       return `[${stamp}] 图纸数据已准备就绪`
     case "ranker_started":
-      return `[${stamp}] 本地神经网络正在对端子附近的文字排序`
+      return `[${stamp}] 正在本机核对引线方向与端子标注`
     case "ranker_finished": {
       const r = event.summary
       return r.status === "unavailable"
-        ? `[${stamp}] 排序模型不可用，接线校验照常进行`
-        : `[${stamp}] 文字排序 ${r.ranked} 组 · 与原生引用分歧 ${r.different} 组 · 附近未找到引用文字 ${r.missing_target ?? 0} 组 · ${r.elapsed_ms} ms`
+        ? `[${stamp}] 文字模型不可用，接线校验照常进行`
+        : `[${stamp}] ${r.lead_checks?.candidates ? `端口局部核对通过 ${r.lead_checks.supported} / ${r.lead_checks.candidates} 项，等待全局校验 · ` : ""}文字排序 ${r.ranked} 组 · 引用分歧 ${r.different} 组 · 未找到引用文字 ${r.missing_target ?? 0} 组 · ${r.elapsed_ms} ms`
     }
     case "progress":
       return `[${stamp}] ${labelStage(event.stage)} · ${summarizeProgress(event)}`

@@ -63,6 +63,54 @@ export const initialCoverageQuery: CoverageQuery = {
   kind: "", sheetId: "", statusFilter: "", decisionFilter: "", search: "", offset: 0, limit: 50,
 }
 
+export const candidateViews = {
+  pending: "待复核", automatic: "自动核实", human: "人工已处理", all: "全部候选",
+}
+
+export const defaultReviewQuery: CoverageQuery = {
+  ...initialCoverageQuery, kind: "port", statusFilter: "candidate", decisionFilter: "candidate_pending",
+}
+
+export const reviewReasons: Record<string, string> = {
+  lead_verified: "已核实端口与引线",
+  human_uncertain: "人工标记存疑",
+  human_conflict: "相关线段或端口已有人工异议",
+  trace_unavailable: "缺少可用的引线证据，请重新分析或核对原图",
+  audit_incomplete: "项目尚未完成全局校验",
+  audit_conflict: "可能关联接线告警，请先核对相关位置",
+  branch_contact_unproven: "分支接点与原生标记不吻合",
+  peer_gap: "线端与对端标记中心存在偏移",
+  direct_proof_missing: "直连关系缺少独立佐证",
+  missing_record: "未找到对应的原生接线记录",
+  unverified_line_style: "线型或图层用途不足以证实这是导线",
+  competing_edge: "引线与多段线边重合，需核对是否为图框或符号轮廓",
+  strip_pointer_unverified: "引线缺少独立记录，端子表未能回指同一接点",
+  missing_peer_number: "已看到接点，缺少对端编号",
+  multiple_terminals: "同一支路有多个端子，需核对分支",
+  foreign_branch: "同网分支涉及其他端口或设备归属不明",
+  undeclared_branch: "图上另有分支，原生记录未列出",
+  record_wires_disconnected: "同网记录中的导线在图上不连续",
+  record_wires_missing: "原生接线记录中的线段未能全部定位",
+  route_reference_mismatch: "接线记录指向的针脚不在已核实路径上",
+  record_number_mismatch: "端子号与原生记录未能互证",
+  conflicting_references: "跨页引用或分支依据有分歧",
+  open_references: "本页引线已定位，跨页端子表引用仍需核对",
+  conflicting_pairs: "对端编号与配对记录未能互证",
+  competing_wire_records: "同一条线对应多条原生记录",
+  junction_unproven: "支线与主干交点缺少可见接点",
+  lead_uncertain: "引线方向无法区分相邻针脚",
+  lead_different: "方向模型与实际落点不一致",
+  lead_outside_field: "无法在邻近端口中唯一定位对端",
+  lead_unavailable: "端侧方向模型不可用",
+  text_uncertain: "相邻号码的文字评分接近",
+  text_different: "文字模型与原生编号不一致",
+  text_tied: "多个号码评分并列",
+  text_unverified: "缺少独立的对端号码核对结果",
+  text_missing_target: "未在端口附近找到引用文字",
+  text_no_reference: "缺少可靠的编号引用",
+  expert_unverified: "模型结果未能与原图证据互证",
+}
+
 export const machineLabels = {
   pending: "待复核", conflict: "冲突", negative: "含否定", unknown: "未知", agreed: "一致",
   unanimous_without_records: "直连未见记录", unassigned_number: "其中快照缺本端号",
@@ -117,10 +165,10 @@ export function coverageFilter(query: CoverageQuery, patch: Partial<CoverageQuer
   if (patch.decisionFilter?.startsWith("ranker_")) {
     next.kind = "port"
     next.statusFilter = ""
-  } else if (patch.decisionFilter?.startsWith("machine_") || patch.decisionFilter === "contact_role") {
+  } else if (patch.decisionFilter?.startsWith("candidate_") || patch.decisionFilter?.startsWith("machine_") || patch.decisionFilter === "contact_role") {
     next.kind = "port"
     next.statusFilter = "candidate"
-  } else if ((next.decisionFilter.startsWith("machine_") || next.decisionFilter === "contact_role") &&
+  } else if ((next.decisionFilter.startsWith("candidate_") || next.decisionFilter.startsWith("machine_") || next.decisionFilter === "contact_role") &&
     (next.kind === "wire" || (next.statusFilter && next.statusFilter !== "candidate"))) {
     next.decisionFilter = ""
   } else if (next.decisionFilter.startsWith("ranker_") && next.kind === "wire") {
@@ -224,6 +272,30 @@ export type CoverageItem = {
   machine_prelabel?: MachinePrelabel | null
   pin_binding?: PinBinding
   label_ranking?: LabelRanking
+  lead_trace?: {
+    status: "verified" | "review"
+    path?: { handle: string; junction?: string }[]
+    peer?: PinBinding["peer"]
+    device?: PinBinding["device"]
+    source_handle?: string
+    witness_handle?: string
+    witness_sheet?: string
+    strip_pointer?: { name: string; sheet_id: string; row: string }
+    open_references?: Array<{ sheet_id: string; name?: string; row?: string; reason: string }>
+    gap?: {
+      endpoint: number[]; marker: number[]; distance: number; registered: string; wire_handle: string
+      same_offset?: { wire_handle: string; dx: number; dy: number }
+    }
+  }
+  candidate_decision?: {
+    status: "review" | "automatic"
+    reason: string
+    scope?: "internal_lead" | "component_pin"
+    issue_ids?: string[]
+    conflicting_items?: (Decision & { item_id: string; handle?: string; kind: "port" | "wire" })[]
+    lead?: { status: string; size?: number; version?: string }
+    text?: string
+  }
 }
 
 export type CoverageSheet = {
@@ -245,6 +317,11 @@ type ResponseRun = { project_id: string; run_id: string }
 
 export type CoveragePage = ResponseRun & {
   available: boolean
+  candidate_summary?: {
+    total: number; pending: number; automatic: number; human: number
+    path: number; internal: number; lead_expert: number; text_expert: number
+    reasons: Record<string, number>
+  }
   machine_summary?: MachineSummary
   summary?: { ports?: CoverageMetric; wires?: CoverageMetric; neural_ranker?: RankingSummary; pin_bindings?: {
     physical_pins: number; named_component_pins: number; named_peers: number; contact_roles?: number
@@ -276,7 +353,7 @@ export function itemName(item: CoverageItem): string {
   const pin = item.pin_binding
   if (pin?.local_number) {
     const local = pin.component?.identity || (pin.contact_role ? contactRoleName(pin.contact_role) : `本地针脚 ${pin.local_number}`)
-    const peer = pin.peer?.identity || (pin.peer && `图块 ${pin.peer.insert_handle} 针脚 ${pin.peer.local_number}`)
+    const peer = item.lead_trace?.peer?.identity || pin.peer?.identity || (pin.peer && `图块 ${pin.peer.insert_handle} 针脚 ${pin.peer.local_number}`)
     return [peer ? local + " → " + peer : local, item.insert_handle && "图块 " + item.insert_handle].filter(Boolean).join(" · ")
   }
   const native = item.native_evidence

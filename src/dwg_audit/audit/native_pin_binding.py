@@ -246,7 +246,9 @@ def _peer_checks(pairs, index, routes):
         if pair.status != "pass" or pair.confidence < .95 or not pair.left_value or not pair.right_value:
             continue
         evidence = pair.evidence or {}
-        if evidence.get("sw_conflicts") or evidence.get("recognition_state") not in (None, "RESOLVED"):
+        if (evidence.get("sw_conflicts") or evidence.get("sw_wire_route_conflict")
+                or evidence.get("terminal_identity_conflicts")
+                or evidence.get("recognition_state") not in (None, "RESOLVED")):
             continue
         if pair.pair_kind == "component_mapping" and evidence.get("physical_identity_binding"):
             if _native_connection_anchor(pair):
@@ -359,3 +361,5 @@ def bind_candidates(candidates, data, lines, pairs, cross_page, *, primitives=()
         from dwg_audit.audit.contact_roles import describe_contacts
         describe_contacts(candidates, index, records, primitives=primitives, texts=texts,
                           pairs=pairs, pages=pages, data=data)
+    from dwg_audit.audit.lead_evidence import trace_candidates
+    trace_candidates(candidates, index, data, pairs, cross_page, primitives=primitives)

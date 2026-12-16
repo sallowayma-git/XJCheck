@@ -119,6 +119,7 @@ export type SeriesChainReport = {
 
 export type ProjectSummary = {
   run: ProjectRun
+  candidate_summary?: { total: number; pending: number; automatic: number; human: number }
   issue_count: number
   page_finding_count: number
   issue_stats: IssueStats

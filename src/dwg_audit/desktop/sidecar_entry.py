@@ -75,7 +75,7 @@ def _run_lightweight_command(argv: list[str]) -> bool:
     parser = argparse.ArgumentParser(prog=f"dwg-audit-sidecar {command}")
     parser.add_argument("--state-db", type=Path)
     if command in _COVERAGE_COMMANDS:
-        from dwg_audit.desktop.coverage_review import ACTIONS, CONTACTS
+        from dwg_audit.desktop.coverage_review import ACTIONS, CANDIDATE_FILTERS, CONTACTS
         from dwg_audit.desktop.machine_prelabels import FILTERS
 
         parser.add_argument("--machine-prelabels", type=Path)
@@ -88,7 +88,8 @@ def _run_lightweight_command(argv: list[str]) -> bool:
             parser.add_argument("--decision-filter", choices=(
                 "pending", "reviewed", "all", "contact_role", "ranker_difference", "ranker_multi_lead",
                 "ranker_no_reference", "ranker_tied",
-                "ranker_local_pin", "ranker_symbol_display", "ranker_view_changed", *ACTIONS, *FILTERS))
+                "ranker_local_pin", "ranker_symbol_display", "ranker_view_changed",
+                *CANDIDATE_FILTERS, *ACTIONS, *FILTERS))
             parser.add_argument("--search")
             parser.add_argument("--limit", type=_bounded_page_size, default=100)
             parser.add_argument("--offset", type=_non_negative_int, default=0)
@@ -303,16 +304,16 @@ def _run_oda_worker_command(argv: list[str]) -> int | None:
 
 
 def _terminal_model_info() -> dict:
-    """Load the embedded weights and exercise the same scorer used by coverage."""
-    from dwg_audit._terminal_weights import SHA256
+    """Load both embedded networks and exercise the production scorer."""
+    from dwg_audit import _lead_weights, _terminal_weights, terminal_lead_ranker
     from dwg_audit.terminal_label_ranker import bundled_model, score
 
-    model = bundled_model()
-    return {
-        "version": model["version"],
-        "sha256": SHA256,
-        "probe": score(model, [0.5] * len(model["features"])),
-    }
+    def probe(model, checksum):
+        return dict(version=model["version"], sha256=checksum,
+                    probe=score(model, [0.5] * len(model["features"])))
+
+    return dict(**probe(bundled_model(), _terminal_weights.SHA256),
+                lead=probe(terminal_lead_ranker.bundled_model(), _lead_weights.SHA256))
 
 
 def main() -> None:

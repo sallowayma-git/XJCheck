@@ -31,6 +31,7 @@ def _spec_source(
     excludes = [
         # The offline trainer and training inputs are not required for inference.
         "dwg_audit.report.train_terminal_ranker",
+        "dwg_audit.report.train_lead_ranker",
         # Desktop does not ship Streamlit UI.
         "streamlit",
         "matplotlib",
@@ -132,6 +133,10 @@ def _spec_source(
         "dwg_audit.desktop.state_store",
         "dwg_audit.terminal_label_ranker",
         "dwg_audit._terminal_weights",
+        "dwg_audit.terminal_lead_ranker",
+        "dwg_audit._lead_weights",
+        "dwg_audit.candidate_decision",
+        "dwg_audit.audit.lead_evidence",
         "dwg_audit.readers.oda_process",
         "dwg_audit.readers.oda_worker",
     ]

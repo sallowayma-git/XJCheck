@@ -44,6 +44,119 @@ def test_preview_highlights_the_proven_branch_only_and_preserves_direct_contact(
     assert len(port["wire_contacts"]) == 1
 
 
+def _supported_project(root, run="one", sha="source"):
+    project = _project(root, run, sha)
+    project["run"]["metadata"].update(include_audit=True, clean_conclusion_allowed=True,
+                                       analysis_status="COMPLETE")
+    item = project["coverage"][0]
+    item.update(electrical_union_eligible=False, in_audit_scope=True,
+                pin_binding=dict(local_number="1", insert_handle="I", point=[5, 10]),
+                native_evidence=dict(wire_id="w", pairs=[]),
+                label_ranking=dict(subject="peer", status="single_reference", size=1,
+                                   native="QD1", native_handle="L", model="text"),
+                lead_trace=dict(status="verified", scope="internal_lead", electrical_union_eligible=False,
+                                path=[dict(handle="W", segment=[5, 10, 8, 10])], wire_handles=["W"],
+                                peer=dict(port_id="peer", category="端子", identity="QD1", label_handle="L",
+                                          insert_handle="J", point=[8, 10])),
+                candidate_decision=dict(status="supported", version="physical-contact-v1",
+                                        electrical_union_eligible=False, human_confirmed=False,
+                                        training_eligible=False, reason="awaiting_audit", scope="internal_lead",
+                                        lead=dict(status="agrees", size=2, version="one", margin=2, top_id="peer"),
+                                        text="single"))
+    return project
+
+
+def test_queue_counts_and_human_overrides_are_reversible_without_model_labels(tmp_path):
+    store = DesktopStateStore(tmp_path / "state.db")
+    store.commit_session_snapshot("one", [_supported_project(tmp_path)])
+
+    def page(which="pending", run="one"):
+        return store.coverage_request("P", run, "load-result-coverage", decision_filter="candidate_" + which)
+
+    def action(item, name, **extra):
+        return store.coverage_request("P", "one", "set-coverage-decision", item_id=item, action=name, **extra)
+
+    assert [x["item_id"] for x in page()["items"]] == ["q"]
+    counts = page()["candidate_summary"]
+    assert store.load_project_summary("P", "one")["candidate_summary"] == counts
+    assert [counts[n] for n in ("total", "pending", "automatic", "human", "lead_expert", "text_expert")] == [
+        2, 1, 1, 0, 1, 0]
+    auto, = page("automatic")["items"]
+    assert not auto["decision"] and auto["candidate_decision"]["status"] == "automatic"
+    assert not store.coverage_request("P", "one", "export-coverage-learning")["samples"]
+    assert page("all")["reviewed_count"] == page("human")["total"] == 0
+    action("w", "reject")
+    assert page()["total"] == 2 and not page("automatic")["total"]
+    detail = store.coverage_request("P", "one", "load-coverage-detail", item_id="p")
+    assert detail["item"]["candidate_decision"]["reason"] == "human_conflict"
+    action("w", "undo")
+    assert page()["total"] == page("automatic")["total"] == 1
+    action("p", "uncertain")
+    assert page()["total"] == 2 and page()["candidate_summary"]["reasons"]["human_uncertain"] == 1
+    action("p", "confirm", contact="uncertain")
+    assert page()["total"] == 2 and store.load_project_summary("P", "one")["candidate_summary"]["pending"] == 2
+    action("p", "confirm", contact="confirmed")
+    assert page("human")["total"] == 1
+    action("w", "reject")
+    assert page()["total"] == 2 and page("human")["total"] == 0
+    conflict = store.coverage_request("P", "one", "load-coverage-detail", item_id="p")["item"]
+    assert conflict["decision"]["contact"] == "confirmed"
+    assert conflict["candidate_decision"]["conflicting_items"][0]["item_id"] == "w"
+    action("w", "undo")
+    assert page("human")["total"] == 1
+    action("p", "undo")
+    assert page()["total"] == 1
+    action("p", "reject")
+    assert page("human")["total"] == 1 and page("automatic")["total"] == 0
+    with sqlite3.connect(store.db_path) as conn:
+        evidence = json.loads(conn.execute("SELECT evidence FROM coverage_reviews ORDER BY seq DESC").fetchone()[0])
+        assert {"candidate_decision", "lead_trace", "label_ranking"}.isdisjoint(evidence["item"])
+    next_run = _supported_project(tmp_path, "two")
+    next_run["coverage"][0]["candidate_decision"]["lead"]["version"] = "two"
+    store.commit_session_snapshot("two", [next_run])
+    assert page("human", "two")["items"][0]["decision"]["action"] == "reject"
+    store.commit_session_snapshot("three", [_supported_project(tmp_path, "three", "changed")])
+    assert page("human", "three")["total"] == 0 and page("automatic", "three")["total"] == 1
+
+
+def test_human_conflicts_use_the_chosen_wire_and_distinguish_object_from_contact(tmp_path):
+    store = DesktopStateStore(tmp_path / "state.db")
+    project = _supported_project(tmp_path)
+    project["coverage"].append({**project["coverage"][1], "wire_id": "w2", "handle": "W2"})
+    store.commit_session_snapshot("one", [project])
+
+    def action(item, name, **extra):
+        return store.coverage_request("P", "one", "set-coverage-decision", item_id=item, action=name, **extra)
+
+    def pending():
+        page = store.coverage_request("P", "one", "load-result-coverage", decision_filter="candidate_pending")
+        return {i["item_id"]: i["candidate_decision"] for i in page["items"]}
+
+    action("p", "confirm")
+    action("w", "reject")
+    assert "p" not in pending()
+    action("p", "correct", alternative_id="w2", contact="confirmed")
+    assert "p" not in pending()
+    action("w2", "reject")
+    assert pending()["p"]["conflicting_items"][0]["item_id"] == "w2"
+    export = store.coverage_request("P", "one", "export-coverage-learning")
+    assert export["contact_conflicts"][0]["wire_id"] == "w2"
+    action("w2", "undo")
+    assert "p" not in pending()
+    action("w2", "correct", alternative_id="p", contact="rejected")
+    assert pending()["p"]["reason"] == "human_conflict"
+    action("w2", "correct", alternative_id="q", contact="rejected")
+    assert "p" not in pending()
+
+
+def test_old_snapshot_does_not_assume_candidates_are_resolved(tmp_path):
+    store = DesktopStateStore(tmp_path / "state.db")
+    store.commit_session_snapshot("one", [_project(tmp_path)])
+    page = store.coverage_request("P", "one", "load-result-coverage", decision_filter="candidate_pending")
+    assert page["total"] == 2 and page["candidate_summary"]["automatic"] == 0
+    assert all(x["candidate_decision"]["reason"] == "trace_unavailable" for x in page["items"])
+
+
 def test_review_round_trip_and_replay_after_snapshot_replacement(tmp_path, capsys):
     db = tmp_path / "desktop.db"
     store = DesktopStateStore(db)

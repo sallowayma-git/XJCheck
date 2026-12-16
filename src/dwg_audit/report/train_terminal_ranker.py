@@ -213,10 +213,15 @@ def _loss(params, batch, gradient=False):
 
 
 def fit(train, validation, *, seed=1729, width=12, epochs=80):
+    return fit_network(train, validation, seed=seed, width=width, epochs=epochs,
+                       schema=SCHEMA, features=FEATURES, supervision=SUPERVISION, prefix="TLR-3.")
+
+
+def fit_network(train, validation, *, seed, width, epochs, schema, features, supervision, prefix):
     if not train or not validation:
         raise ValueError("Need unambiguous examples for training and validation")
     rng = np.random.default_rng(seed)
-    params = [rng.normal(0, .3, (width, len(FEATURES))), np.zeros(width), rng.normal(0, .3, width)]
+    params = [rng.normal(0, .3, (width, len(features))), np.zeros(width), rng.normal(0, .3, width)]
     m, v = [[np.zeros_like(p) for p in params] for _ in range(2)]
     validation_batch = _batch(validation)
     best_loss, best, step, best_epoch = float("inf"), None, 0, 0
@@ -237,7 +242,7 @@ def fit(train, validation, *, seed=1729, width=12, epochs=80):
             break
     hidden, bias, out = [p.round(8).tolist() for p in best]
     version = sha256(json.dumps([hidden, bias, out]).encode()).hexdigest()[:8]
-    return dict(schema=SCHEMA, supervision=SUPERVISION, features=list(FEATURES), version="TLR-3." + version,
+    return dict(schema=schema, supervision=supervision, features=list(features), version=prefix + version,
                 hidden=hidden, bias=bias, out=out, train_groups=len(train), selected_epoch=best_epoch)
 
 

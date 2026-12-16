@@ -138,6 +138,7 @@ class SuperworksData:
     native_symbol_refs: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     device_frames: list[dict[str, Any]] = field(default_factory=list)
     nonplanar_lines: set[tuple[str, str]] = field(default_factory=set)
+    continuous_lines: set[tuple[str, str]] = field(default_factory=set)
     # Model-space wire end points of the sheet: (file_id, wire handle) -> {wire_side: (x, y)}.
     wire_endpoints: dict[tuple[str, str], dict[int, tuple[float, float]]] = field(default_factory=dict)
 
@@ -148,6 +149,7 @@ class SuperworksData:
             getattr(self, name).extend(getattr(other, name))
         self.native_symbol_refs.update(other.native_symbol_refs)
         self.nonplanar_lines.update(other.nonplanar_lines)
+        self.continuous_lines.update(other.continuous_lines)
         self.wire_endpoints.update(other.wire_endpoints)
         self.extraction_seconds += other.extraction_seconds
 
@@ -289,11 +291,18 @@ def _point_segment_distance(px, py, ax, ay, bx, by):
     return math.hypot(px - (ax + fraction * vx), py - (ay + fraction * vy))
 
 
-def _wire_index(doc):
+def _wire_index(doc, data, file_id):
     grid = defaultdict(list)
+    layers = {layer.dxf.name.casefold(): str(layer.dxf.linetype).upper() for layer in doc.layers}
     for e in doc.modelspace():
         if e.dxftype() == "LINE":
             points = [e.dxf.start, e.dxf.end]
+            layer = e.dxf.layer.casefold()
+            style = str(e.dxf.linetype).upper()
+            if style == "BYLAYER":
+                style = layers.get(layer)
+            if style == "CONTINUOUS" and layer in layers:
+                data.continuous_lines.add((file_id, e.dxf.handle))
         elif e.dxftype() == "LWPOLYLINE" and not e.closed and not xvalues(e, "LD_CONNECT_DOT", 1000):
             vertices = list(e.vertices_in_wcs())
             points = [vertices[0], vertices[-1]] if vertices else []
@@ -498,7 +507,7 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
     start = time.perf_counter()
     data = SuperworksData()
     data.device_frames.extend(_device_frames(doc, file_id, sheet_id))
-    grid = _wire_index(doc)
+    grid = _wire_index(doc, data, file_id)
     for cell in grid.values():
         for handle, side, point in cell:
             data.wire_endpoints.setdefault((file_id, handle), {})[side] = (float(point.x), float(point.y))

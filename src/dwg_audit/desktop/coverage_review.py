@@ -6,6 +6,7 @@ import json
 import math
 import os
 import uuid
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from dwg_audit.prelabel_schema import observed_item
 
 ACTIONS = ("confirm", "reject", "correct", "duplicate", "uncertain")
 CONTACTS = ("confirmed", "rejected", "uncertain")
+CANDIDATE_FILTERS = ("candidate_pending", "candidate_automatic", "candidate_human", "candidate_all")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coverage_items (
@@ -46,6 +48,9 @@ def project_key(project):
 
 
 def replace_inventory(conn, project):
+    # History and preview requests do not load the extraction/model stack.
+    from dwg_audit.candidate_decision import finalize
+
     run = project["run"]
     conn.execute("DELETE FROM coverage_items WHERE run_id=?", (run["run_id"],))
 
@@ -58,9 +63,11 @@ def replace_inventory(conn, project):
                 raise ValueError("Coverage report belongs to a different project")
             source = project.get("source_hashes", {}).get(item["file_id"])
             data = {**item, "item_id": item[f"{kind}_id"]}
+            if kind == "port" and item["coverage_status"] == "candidate":
+                data["candidate_decision"] = finalize(data, run, project.get("issues"), source)
             payload = _json(data)
             # Without a drawing fingerprint, only the original run may reuse this label.
-            evidence = _json(observed_item(data)) if "label_ranking" in data else payload
+            evidence = _json(observed_item(data)) if kind == "port" else payload
             fingerprint = _hash([source or run["run_id"], evidence])
             yield (run["run_id"], item[f"{kind}_id"], item["file_id"], item["sheet_id"],
                    kind, item["coverage_status"], source, fingerprint, payload)
@@ -148,6 +155,85 @@ class CoverageReview:
             return {}, {"status": "missing"}
         return machine_prelabels.load(self.conn, self.labels, self.scope["project_id"], _CURRENT, self.params)
 
+    def _candidates(self):
+        """Project the current task list without writing a single review event."""
+        from dwg_audit.domain.coverage_learning import build_learning_export
+
+        events = self._events()
+        # Human contact decisions concern the exact pair they selected, which
+        # may be a correction. Use the same conflicts as the learning export.
+        # Confirming the object alone does not assert any contact.
+        opinions = {}
+        blocked_wires, blocked_ports = defaultdict(list), defaultdict(list)
+        for choice in events:
+            item = choice["item"]
+            scope = item["file_id"], item["sheet_id"]
+            ref = dict(item_id=item["item_id"], kind=item["kind"], action=choice["action"],
+                       contact=choice.get("contact"), handle=item.get("handle") or item.get("insert_handle"))
+            opinions[choice["event_id"]] = ref
+            if choice["action"] == "confirm" and choice.get("contact") in (None, "confirmed"):
+                continue
+            if item["kind"] == "wire":
+                blocked_wires[*scope, item["handle"]].append(ref)
+            else:
+                for p in item.get("producer_ids", ()):
+                    blocked_ports[*scope, p].append(ref)
+                for hit in item.get("wire_contacts", ()):
+                    if hit.get("wire_handle"):
+                        blocked_wires[*scope, hit["wire_handle"]].append(ref)
+        disputed = defaultdict(dict)
+        if len(events) > 1 and any(e.get("contact") == "confirmed" for e in events):
+            for conflict in build_learning_export(events)["contact_conflicts"]:
+                key = conflict["port_id"]
+                for event_id in conflict["event_ids"]:
+                    ref = opinions[event_id]
+                    if ref["item_id"] != key:
+                        disputed[key][ref["item_id"]] = ref
+        rows = self.conn.execute("SELECT i.payload,r.decision " + _CURRENT +
+                                 " AND i.kind='port' AND i.status='candidate'", self.params)
+        states, reasons, counts, overrides = {}, Counter(), Counter(), {}
+        for row in rows:
+            item = _item(row)
+            key = item["item_id"]
+            scope = item["file_id"], item["sheet_id"]
+            choice = item.get("decision")
+            support = item.get("candidate_decision") or {}
+            trace = item.get("lead_trace") or {}
+            handles = trace.get("wire_handles") or [h.get("wire_handle") for h in item.get("wire_contacts", ())]
+            peer = (trace.get("peer") or (item.get("pin_binding") or {}).get("peer") or {}).get("port_id")
+            conflicts = disputed.get(key, {})
+            if not choice and support.get("status") == "automatic":
+                conflicts = {ref["item_id"]: ref for h in handles for ref in blocked_wires.get((*scope, h), ())
+                             if ref["item_id"] != key}
+                conflicts.update((ref["item_id"], ref) for ref in blocked_ports.get((*scope, peer), ())
+                                 if ref["item_id"] != key)
+            if conflicts:
+                overrides[key] = dict(support, status="review", reason="human_conflict",
+                                      conflicting_items=list(conflicts.values()))
+                reasons["human_conflict"] += 1
+                state = "pending"
+            elif choice:
+                state = "pending" if choice["action"] == "uncertain" or choice.get("contact") == "uncertain" else "human"
+                if state == "pending":
+                    reasons["human_uncertain"] += 1
+            elif support.get("status") == "automatic":
+                state = "automatic"
+                counts["path"] += len(trace["path"]) > 1
+                counts["internal"] += support["scope"] == "internal_lead"
+                counts["lead_expert"] += support["lead"]["status"] == "agrees"
+                counts["text_expert"] += support["text"] == "agrees"
+            else:
+                state = "pending"
+                reasons[support.get("reason", "trace_unavailable")] += 1
+            states[key] = state
+            counts[state] += 1
+        summary = {name: counts[name] for name in ("pending", "automatic", "human", "internal",
+                                                    "path", "lead_expert", "text_expert")}
+        return states, overrides, dict(summary, total=len(states), reasons=dict(reasons.most_common()))
+
+    def candidate_summary(self):
+        return self._candidates()[2]
+
     def page(self, *, kind=None, sheet_id=None, status_filter=None, decision_filter=None,
              search=None, limit=100, offset=0):
         if not 1 <= limit <= 5000 or offset < 0:
@@ -155,6 +241,7 @@ class CoverageReview:
         query = _CURRENT
         params = list(self.params)
         labels, machine_summary = self._machine()
+        states, overrides, candidate_summary = self._candidates()
         order = "i.sheet_id,i.item_id"
         for column, value in (("i.kind", kind), ("i.sheet_id", sheet_id), ("i.status", status_filter)):
             if value and value != "all":
@@ -163,7 +250,14 @@ class CoverageReview:
         if search and search.strip():
             query += " AND instr(lower(i.payload), lower(?))>0"
             params.append(search.strip())
-        if decision_filter == "ranker_difference":
+        if decision_filter in CANDIDATE_FILTERS:
+            state = decision_filter.removeprefix("candidate_")
+            keys = [key for key, value in states.items() if state in (value, "all")]
+            query += " AND i.item_id IN (SELECT value FROM json_each(?))"
+            params.append(_json(keys))
+            order = ("json_extract(i.payload, '$.candidate_decision.reason'),i.sheet_id,"
+                     "json_extract(i.payload, '$.lead_trace.gap.distance'),i.item_id")
+        elif decision_filter == "ranker_difference":
             query += (" AND (json_extract(i.payload, '$.label_ranking.agrees')=0"
                       " OR json_extract(i.payload, '$.label_ranking.status')='missing_target')")
         elif decision_filter in ("ranker_no_reference", "ranker_tied"):
@@ -205,12 +299,15 @@ class CoverageReview:
         rows = self.conn.execute("SELECT i.item_id,i.payload,r.decision " + query +
                                  " ORDER BY " + order + " LIMIT ? OFFSET ?", (*params, limit, offset))
         items = [{**_item(r), "machine_prelabel": machine_prelabels.hint(labels.get(r["item_id"]))} for r in rows]
+        for item in items:
+            if item["item_id"] in overrides:
+                item["candidate_decision"] = overrides[item["item_id"]]
         sheets = self.conn.execute("""SELECT sheet_id,file_id,filename,sheet_no,sheet_title FROM page_findings
                                     WHERE run_id=? ORDER BY sheet_order,sheet_id""", (self.run_id,))
         available = self.metadata.get("coverage_available", bool(self.key))
         return dict(**self.scope, available=available, items=items, total=total, machine_summary=machine_summary,
                     reviewed_count=reviewed, limit=limit, offset=offset, sheets=[dict(r) for r in sheets],
-                    summary=self.metadata.get("physical_coverage_summary"))
+                    candidate_summary=candidate_summary, summary=self.metadata.get("physical_coverage_summary"))
 
     def _row(self, item_id):
         row = self.conn.execute("SELECT i.*,r.decision " + _CURRENT + " AND i.item_id=?",
@@ -233,6 +330,18 @@ class CoverageReview:
         observed = _observed_targets(item, targets)
         wires, ports = ([item], observed) if item["kind"] == "wire" else (observed, [item])
         binding = item.get("pin_binding") or {}
+        trace = item.get("lead_trace") or {}
+        if trace.get("gap"):
+            points = [*points, trace["gap"]["endpoint"], trace["gap"]["marker"]]
+            if other := trace["gap"].get("same_offset"):
+                points.extend([other["endpoint"], other["marker"]])
+        if trace.get("status") == "verified" and len(trace["path"]) > 1 and len(wires) == 1:
+            handles = [step["handle"] for step in trace["path"]]
+            branches = [w for _, _, w in targets if w.get("handle") in handles[1:]]
+            if (wires[0]["handle"] == handles[0]
+                    and sorted(w["handle"] for w in branches) == sorted(handles[1:])):
+                wires = [*wires, *(dict(w, branch=True) for w in branches)]
+                points = [*points, trace["peer"]["point"], *(p for w in wires for p in w["coordinates"])]
         role = binding.get("contact_role") or {}
         if role.get("opposite_point"):
             # Frame the symbol and both sides, but highlight only the selected
@@ -266,6 +375,10 @@ class CoverageReview:
 
         row = self._row(item_id)
         item = _item(row)
+        if item["coverage_status"] == "candidate":
+            _, overrides, _ = self._candidates()
+            if item_id in overrides:
+                item["candidate_decision"] = overrides[item_id]
         labels, _ = self._machine()
         item["machine_prelabel"] = machine_prelabels.hint(labels.get(item_id), detail=True)
         targets = _targets(self.conn, self.run_id, item, alternative_search)

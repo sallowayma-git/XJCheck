@@ -516,16 +516,20 @@ def label_windows(ports, texts, lines, *, nonplanar=(), symbols=(), native_refs=
 
 
 def decode_model(raw, expected_sha):
+    return decode_network(raw, expected_sha, SCHEMA, SUPERVISION, FEATURES)
+
+
+def decode_network(raw, expected_sha, schema, supervision, features):
     if not raw or len(raw) > 65536 or sha256(raw.encode()).hexdigest() != expected_sha:
         raise ValueError("Invalid model checksum")
     model = json.loads(raw)
-    if (model["schema"] != SCHEMA or model["supervision"] != SUPERVISION
-            or model["features"] != list(FEATURES) or not isinstance(model["version"], str)
+    if (model["schema"] != schema or model["supervision"] != supervision
+            or model["features"] != list(features) or not isinstance(model["version"], str)
             or not model["version"] or len(model["version"]) > 48):
-        raise ValueError("Unexpected terminal label model")
+        raise ValueError("Unexpected terminal model")
     hidden, bias, out = model["hidden"], model["bias"], model["out"]
     if (not 1 <= len(hidden) <= 32 or len(hidden) != len(bias) or len(out) != len(bias)
-            or any(len(row) != len(FEATURES) for row in hidden)
+            or any(len(row) != len(features) for row in hidden)
             or any(type(x) not in (int, float) or not math.isfinite(x) or abs(x) > 100
                    for row in (*hidden, bias, out) for x in row)):
         raise ValueError("Invalid network dimensions or weights")
@@ -580,6 +584,7 @@ def rank_window(model, group, *, include_ties=False):
     top = group.labels[order[0]]
     result = dict(status="ranked", model=model["version"], size=len(scores), native=target.value, native_handle=target.handle,
                   top=top.value, top_handle=top.handle, native_rank=sum(s >= scores[group.target] - 1e-6 for s in scores),
+                  margin=round(scores[order[0]] - scores[order[1]], 5),
                   agrees=order[0] == group.target, audit_eligible=False, training_eligible=False)
     if group.other_views:
         result["view_count"] = 1 + len(group.other_views)
@@ -600,6 +605,8 @@ def _compare(artifacts, coverage, model):
     missing_symbols, displays = set(), set()
     counts = Counter()
     native_refs = getattr(sw, "native_symbol_refs", None)
+    traced = {(p["file_id"], p["sheet_id"], trace["peer"]["port_id"])
+              for p in coverage.ports if (trace := p.get("lead_trace")) and trace.get("status") == "verified"}
 
     def display_fields(file_id, sheet_id, owner):
         refs = native_refs[file_id, sheet_id, owner.removeprefix("/")]
@@ -629,7 +636,7 @@ def _compare(artifacts, coverage, model):
             results[key] = missing
         elif len(window.labels) == 1:
             counts["single"] += 1
-            if window.local_pin or window.symbol_display:
+            if window.local_pin or window.symbol_display or key in traced:
                 label, = window.labels
                 results[key] = dict(status="single_reference", native=label.value, native_handle=label.handle,
                                     model=model["version"], size=1, audit_eligible=False, training_eligible=False)
@@ -675,7 +682,7 @@ def _compare(artifacts, coverage, model):
             result["opposite_owner"], = others
     changes = []
     for item in coverage.ports:
-        peer = (item.get("pin_binding") or {}).get("peer") or {}
+        peer = (item.get("lead_trace") or {}).get("peer") or (item.get("pin_binding") or {}).get("peer") or {}
         own = item.get("producer_ids") or ()
         is_peer = bool(peer.get("port_id") and peer.get("identity"))
         ids = (peer["port_id"],) if is_peer else own

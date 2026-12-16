@@ -209,8 +209,8 @@ export function AuditFlowDiagram({
   const status = isComplete ? "已完成" : isAnalyzing ? "处理中" : "等待开始"
   const statusTone = isComplete ? "is-complete" : isAnalyzing ? "is-running" : "is-idle"
   const note = isComplete
-    ? "排序建议可在“识别覆盖”中查看，不计入接线问题。"
-    : "三引擎汇总后，神经网络在本机对端子标注排序，仅供复核。"
+    ? "打开“识别覆盖”核对剩余候选端口。接线告警单独保留。"
+    : "本机模型分别核对引线方向和端子号码。全局校验后，证据一致的候选无需逐项确认。"
 
   const flashNode = (key: NodeKey) => {
     const element = nodeRefs.current[key]
@@ -417,7 +417,7 @@ export function AuditFlowDiagram({
         <span className={`flow-status ${statusTone}`}>{status}</span>
       </div>
       <p className="flow-note">{note}</p>
-      <div className="flow-stage" aria-label="三引擎识别与协调，分别输出接线校验结果和神经网络排序建议">
+      <div className="flow-stage" aria-label="三引擎识别与协调，核对端口与引线并执行接线校验">
         <div ref={containerRef} className={`flow-diagram ${idle ? "is-idle" : ""}`}>
           {geometry ? (
             <svg
@@ -550,7 +550,7 @@ export function AuditFlowDiagram({
           >
             <div className="flow-coverage-list" role="status" title={rank.versions || undefined}>
               <span>{rank.detail}</span>
-              {rank.versions && <span>仅供复核 · {rank.versions}</span>}
+              {rank.versions && <span>{rank.versions}</span>}
             </div>
           </FlowNode>
 
