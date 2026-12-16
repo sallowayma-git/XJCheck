@@ -350,7 +350,7 @@ const mockRecentProjects: RecentProject[] = [
     status: "completed",
     sheet_count: 24,
     pair_count: 585,
-    issue_count: 482,
+    issue_count: mockIssues.length,
   },
 ]
 
@@ -547,10 +547,7 @@ const DEMO_PAGE_TITLES = [
 const DEMO_PAGE_COUNT = 24
 const DEMO_FAILED_PAGE = 14
 
-/**
- * 演示模式（浏览器 mock）的模拟运行：按页推进，部分页面按需分流到 V1 / V2。
- * `demo_route` 只在 mock 事件中出现，真实 sidecar 事件不含分流信息。
- */
+/** Browser-only demonstration. Keep the same stage boundaries as the sidecar. */
 export async function emitMockAnalyzeSessionEvents(
   inputRoot: string,
   onEvent: (event: SidecarEvent) => void,
@@ -571,7 +568,7 @@ export async function emitMockAnalyzeSessionEvents(
     },
     120,
   )
-  await emit({ event: "project_started", project_root: inputRoot }, 120)
+  await emit({ event: "project_started", project_root: inputRoot, project_count: 1 }, 120)
   await emit(
     {
       event: "progress",
@@ -602,7 +599,6 @@ export async function emitMockAnalyzeSessionEvents(
       await emit({ event: "page_finished", stage: "convert", file_id: fileId, filename, status: "failed_invalid_header" }, 260)
       continue
     }
-    const demoRoute = index % 4 === 1 ? "v1" : index % 4 === 3 ? "v2" : null
     await emit(
       {
         event: "page_finished",
@@ -611,12 +607,13 @@ export async function emitMockAnalyzeSessionEvents(
         filename,
         status: "converted",
         dxf_path: `F:\\workspace\\XJToolkit\\.tmp\\mock\\${fileId}.dxf`,
-        demo_route: demoRoute,
       },
       260,
     )
   }
 
+  await emit({ event: "progress", stage: "convert", file_count: DEMO_PAGE_COUNT,
+    conversion_counts: { converted: DEMO_PAGE_COUNT - 1, failed_invalid_header: 1 } }, 540)
   await emit(
     {
       event: "progress",
@@ -643,7 +640,13 @@ export async function emitMockAnalyzeSessionEvents(
     1000,
   )
 
-  for (const issue of mockIssues.slice(0, 3)) {
+  await emit({ event: "ranker_started", project_id: project.project_id }, 850)
+  await emit({ event: "ranker_finished", project_id: project.project_id, summary: {
+    status: "complete", version: "演示", ranked: 108, agreed: 107, different: 1, elapsed_ms: 43,
+    audit_eligible: false, lead_checks: { candidates: 14, ranked: 10, supported: 9, lead_version: "演示" },
+  } }, 850)
+  await emit({ event: "project_artifacts_ready", session_id: project.session_id, project_dir: project.artifact_dir }, 450)
+  for (const issue of mockIssues) {
     await emit(
       {
         event: "issue_found",
@@ -674,7 +677,9 @@ export async function emitMockAnalyzeSessionEvents(
     },
     700,
   )
-  const demoProject: RecentProject = { ...project, coverage_ratio: 0.967 }
+  await emit({ event: "audit_finished", project_dir: project.artifact_dir, issue_count: project.issue_count }, 550)
+  const demoProject: RecentProject = { ...project, coverage_ratio: 0.967,
+    candidate_summary: { total: 14, automatic: 8, pending: 6, human: 0, reasons: { audit_conflict: 1 } } }
   await emit(
     {
       event: "project_stored",
@@ -687,6 +692,7 @@ export async function emitMockAnalyzeSessionEvents(
       pair_count: demoProject.pair_count,
       issue_count: demoProject.issue_count,
       coverage_ratio: demoProject.coverage_ratio,
+      candidate_summary: demoProject.candidate_summary,
     },
     500,
   )

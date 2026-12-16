@@ -34,10 +34,17 @@ def test_snapshot_reuses_results_after_cleanup_and_reaudits_changed_pages(tmp_pa
     monkeypatch.setattr("dwg_audit.ingest.dwg_converter.odafc.convert", convert)
     db = tmp_path / "state.db"
     workspace = tmp_path / "sessions"
+    summaries = {}
     def run(session, *, compact=True):
-        return analyze_session(input_root=project, workspace_root=workspace, session_id=session,
-            state_db_path=db, event_writer=DesktopEventWriter(StringIO()), compact_after_store=compact)
+        output = StringIO()
+        result = analyze_session(input_root=project, workspace_root=workspace, session_id=session,
+            state_db_path=db, event_writer=DesktopEventWriter(output), compact_after_store=compact)
+        summaries[session] = {event["stage"]: event for event in map(json.loads, output.getvalue().splitlines())
+                              if event["event"] == "progress"}
+        return result
     run("first")
+    assert summaries["first"]["convert"]["conversion_counts"] == {"converted": 2}
+    assert summaries["first"]["extract"]["reused_page_count"] == 0
     assert not (workspace / "first").exists()
     assert len(conversions) == 2
     import dwg_audit.report.rerun as rerun
@@ -52,6 +59,8 @@ def test_snapshot_reuses_results_after_cleanup_and_reaudits_changed_pages(tmp_pa
         exact.setattr(pipeline, "extract_wire_pairs", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Recognition repeated")))
         second = run("same", compact=False)
     assert len(conversions) == 2 and len(audits) == 1
+    assert summaries["same"]["convert"]["conversion_counts"] == {"cached": 2}
+    assert summaries["same"]["extract"]["reused_page_count"] == 2
     perf = json.loads((Path(second[0]["artifact_dir"]) / "performance.json").read_text(encoding="utf-8"))
     assert perf["stage_seconds"]["reused_page_count"] == 2
     # A readable but incomplete relation payload must recompute recognition,
@@ -66,6 +75,8 @@ def test_snapshot_reuses_results_after_cleanup_and_reaudits_changed_pages(tmp_pa
     assert len(conversions) == 2 and len(audits) == 2
     sources[1].write_bytes(b"AC1018-changed")
     third = run("changed", compact=False)
+    assert summaries["changed"]["convert"]["conversion_counts"] == {"cached": 1, "converted": 1}
+    assert summaries["changed"]["extract"]["reused_page_count"] == 1
     assert len(conversions) == 3 and conversions[-1][1] == b"AC1018-changed"
     changed_dir = Path(third[0]["artifact_dir"])
     assert json.loads((changed_dir / "performance.json").read_text(encoding="utf-8"))["stage_seconds"]["reused_page_count"] == 1

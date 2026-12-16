@@ -1,6 +1,15 @@
 export type IssueStatus = "open" | "ignored" | "resolved" | "false_positive" | string
 
+export type CandidateSummary = {
+  total: number
+  pending: number
+  automatic: number
+  human: number
+  reasons?: Record<string, number>
+}
+
 export type RecentProject = {
+  candidate_summary?: CandidateSummary
   snapshot_available?: boolean
   run_id: string
   session_id: string
@@ -119,7 +128,7 @@ export type SeriesChainReport = {
 
 export type ProjectSummary = {
   run: ProjectRun
-  candidate_summary?: { total: number; pending: number; automatic: number; human: number }
+  candidate_summary?: CandidateSummary
   issue_count: number
   page_finding_count: number
   issue_stats: IssueStats
@@ -227,13 +236,6 @@ export type AnalyzeSessionResult = {
   projects: RecentProject[]
 }
 
-export type RunStageCard = {
-  stage: string
-  label: string
-  detail: string
-  done: boolean
-}
-
 export type RunStartedEvent = {
   event: "run_started"
   session_id: string
@@ -245,6 +247,7 @@ export type RunStartedEvent = {
 export type ProjectStartedEvent = {
   event: "project_started"
   project_root: string
+  project_count?: number
 }
 
 export type ProjectArtifactsReadyEvent = {
@@ -259,6 +262,8 @@ export type ProgressEvent = {
   project_root?: string
   project_dir?: string
   file_count?: number
+  conversion_counts?: Record<string, number>
+  reused_page_count?: number
   sheet_count?: number
   text_count?: number
   line_count?: number
@@ -287,8 +292,6 @@ export type PageFinishedEvent = {
   filename: string
   status: string
   dxf_path?: string | null
-  /** 仅浏览器演示模式（mock）写入；真实 sidecar 事件不含逐页分流信息。 */
-  demo_route?: "v1" | "v2" | null
 }
 
 export type WarningEvent = {
@@ -330,6 +333,7 @@ export type AuditFinishedEvent = {
 
 export type ProjectStoredEvent = {
   event: "project_stored"
+  candidate_summary?: CandidateSummary
   session_id: string
   run_id: string
   project_id: string
@@ -361,6 +365,8 @@ export type SidecarEvent =
   | import("./lib/terminalRanker").RankingEvent
   | RunStartedEvent
   | ProjectStartedEvent
+  | { event: "project_finished"; project_root: string; project_dir: string }
+  | { event: "workspace_compacted" }
   | ProjectArtifactsReadyEvent
   | ProgressEvent
   | PageStartedEvent

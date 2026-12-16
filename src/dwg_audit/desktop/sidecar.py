@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
+import sqlite3
 import sys
 import threading
 import uuid
@@ -110,6 +112,16 @@ def analyze_session(
         raise
 
     for summary in stored_runs:
+        # Only the committed queue has applied both audit vetoes and prior
+        # human decisions. Keep absent inventories distinct from an empty one.
+        try:
+            stored = state_store.load_project_summary(summary["project_id"], summary["run_id"])
+            if stored and "candidate_summary" in stored:
+                summary["candidate_summary"] = stored["candidate_summary"]
+        except (sqlite3.Error, ValueError, LookupError):
+            # Progress metadata cannot invalidate a successfully committed run.
+            logging.getLogger(__name__).warning("Could not read candidate counts for %s", summary["run_id"],
+                                                exc_info=True)
         writer.emit("project_stored", session_id=run_session_id, **summary)
 
     compact_info: dict[str, Any] | None = None

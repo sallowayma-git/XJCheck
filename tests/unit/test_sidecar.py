@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 from io import StringIO
 from pathlib import Path
@@ -77,6 +78,43 @@ def test_analyze_session_emits_events_and_stores_project_result(monkeypatch, tmp
     assert lines[0]["event"] == "run_started"
     assert any(line["event"] == "project_stored" for line in lines)
     assert lines[-1]["event"] == "run_finished"
+    assert "candidate_summary" not in runs[0]  # Older output without a coverage inventory.
+
+
+def test_all_process_results_use_each_committed_queue(monkeypatch, tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    projects = [workspace / "batch" / name for name in ("A", "B")]
+    for index, directory in enumerate(projects):
+        _write_project_output(directory)
+        manifest = directory / "manifest.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_text(json.dumps(dict(data, project_id=directory.name)), encoding="utf-8")
+        with gzip.open(directory / "findings" / "physical_coverage.jsonl.gz", "wt", encoding="utf-8") as stream:
+            if index:
+                # A local proposal without proof must stay pending after import.
+                stream.write(json.dumps(dict(kind="port", project_id=directory.name, file_id="F1", sheet_id="S1",
+                    port_id="pin", coverage_status="candidate", native_evidence={},
+                    candidate_decision=dict(status="supported", reason="awaiting_audit"))) + "\n")
+
+    def workflow(**kwargs):
+        return AnalysisRunResult(input_root=tmp_path, output_root=workspace, project_dirs=projects,
+                                 audit_dirs=[p / "audit" for p in projects], config_path=None,
+                                 run_summary_path=workspace / "summary.json", config={})
+
+    monkeypatch.setattr("dwg_audit.desktop.sidecar.run_analysis_workflow", workflow)
+    state_db = tmp_path / "desktop_state.db"
+    stream = StringIO()
+    runs = analyze_session(input_root=tmp_path, workspace_root=workspace, session_id="batch",
+                           state_db_path=state_db, event_writer=DesktopEventWriter(stream), compact_after_store=False)
+    store = DesktopStateStore(state_db)
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    saved = [e for e in events if e["event"] == "project_stored"]
+    assert len(saved) == len(runs) == 2
+    assert events[-1]["event"] == "run_finished" and events[-1]["projects"] == runs
+    for index, (event, run) in enumerate(zip(saved, runs, strict=True)):
+        counts = store.load_project_summary(run["project_id"], run["run_id"])["candidate_summary"]
+        assert event["candidate_summary"] == run["candidate_summary"] == counts
+        assert (counts["total"], counts["automatic"], counts["pending"]) == (index, 0, index)
 
 
 def test_analyze_session_discards_workspace_when_workflow_fails(monkeypatch, tmp_path: Path) -> None:

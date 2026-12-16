@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import time
+from collections import Counter
 from pathlib import Path
 
 from dwg_audit.audit.line_groups import wire_break_evidence_by_sheet
@@ -96,7 +97,7 @@ def analyze_input_root(
         stage_seconds = {}
         logger.info("Analyzing project root: %s", project_root)
         if event_sink is not None:
-            event_sink.emit("project_started", project_root=str(project_root))
+            event_sink.emit("project_started", project_root=str(project_root), project_count=len(project_roots))
         scan = scan_project(project_root, config=config)
         stage_seconds["scan"] = time.perf_counter() - project_started
         if event_sink is not None:
@@ -139,6 +140,12 @@ def analyze_input_root(
             event_sink=event_sink,
         ) or []
         stage_seconds["convert"] = time.perf_counter() - stage_started
+        if event_sink is not None:
+            # Reused page facts bypass the converter and its per-file events.
+            # Reconcile the live display with the final per-source statuses.
+            statuses = Counter(source.conversion_status for source in scan.manifest.source_files)
+            event_sink.emit("progress", stage="convert", project_root=str(project_root),
+                            file_count=len(scan.manifest.source_files), conversion_counts=dict(statuses))
         stage_started = time.perf_counter()
         extraction_result = extract_cad_artifacts(
             scan,
@@ -169,6 +176,7 @@ def analyze_input_root(
                 project_root=str(project_root),
                 text_count=len(texts),
                 line_count=len(lines),
+                reused_page_count=stage_seconds["reused_page_count"],
                 block_count=len(blocks),
                 polyline_count=len(polylines),
                 warning_count=len(extraction_warnings),

@@ -84,7 +84,7 @@ def assess(item, layout, model):
 def assess_candidates(artifacts, coverage):
     cases = [p for p in coverage.ports if p.get("coverage_status") == "candidate"]
     if not cases:
-        return dict(version=VERSION, candidates=0, supported=0)
+        return dict(version=VERSION, candidates=0, supported=0, ranked=0)
     try:
         model = terminal_lead_ranker.bundled_model()
     except Exception:
@@ -104,7 +104,10 @@ def assess_candidates(artifacts, coverage):
             result = _decision("review", "trace_unavailable")
         item["candidate_decision"] = result
         decisions.append(result)
-    return dict(version=VERSION, lead_version=model["version"] if model else None,
+    # A single possible peer needs no neural comparison. Count actual scores,
+    # including uncertain/disagreeing results, independently of local support.
+    ranked = sum(bool(d.get("lead", {}).get("version")) for d in decisions)
+    return dict(version=VERSION, lead_version=model["version"] if model else None, ranked=ranked,
                 candidates=len(cases), supported=sum(d["status"] == "supported" for d in decisions),
                 reasons=dict(sorted(Counter(d["reason"] for d in decisions).items())))
 

@@ -142,8 +142,21 @@ def test_a_damaged_trace_is_quarantined_per_candidate(monkeypatch):
     result = decision.assess_candidates(SimpleNamespace(superworks=SimpleNamespace()),
                                         SimpleNamespace(ports=[invalid, valid]))
     assert result["supported"] == 1
+    assert result["ranked"] == 0  # The only valid lead has just one possible peer.
     assert invalid["candidate_decision"]["reason"] == "trace_unavailable"
     assert valid["candidate_decision"]["status"] == "supported"
+
+
+def test_direction_model_counts_only_compared_fields_even_when_the_experts_disagree(monkeypatch):
+    first, second, untraced = _item(), _item(), _item()
+    second["label_ranking"]["top_handle"] = "different"
+    untraced.pop("lead_trace")
+    field = lead.Field(("p1", "p2"), ((1,), (-1,)))
+    monkeypatch.setattr(lead, "LeadLayout", lambda *args: SimpleNamespace(field=lambda *args: field))
+    monkeypatch.setattr(lead, "bundled_model", lambda: dict(hidden=[[1]], bias=[0], out=[4], version="test"))
+    summary = decision.assess_candidates(SimpleNamespace(superworks=SimpleNamespace()),
+                                        SimpleNamespace(ports=[first, second, untraced]))
+    assert (summary["candidates"], summary["ranked"], summary["supported"]) == (3, 2, 1)
 
 
 @pytest.mark.parametrize("group", ["unresolved", "candidates"])
