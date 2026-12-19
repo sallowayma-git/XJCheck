@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>疑难接线 · 人工验收</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f3ee;color:#252d30;font:14px/1.55 "Microsoft YaHei",sans-serif}button,select,input{font:inherit;border:1px solid #b8c2c1;background:white;color:inherit;border-radius:5px;padding:7px 12px}button,select,summary{cursor:pointer}button:hover,summary:hover{background:#e6ede9}button:disabled{opacity:.45}header,footer,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{background:#182e32;color:#f4f3ee;padding:13px 20px}header strong{font-size:18px;letter-spacing:1px}header button{color:#142c32}#total{margin-left:auto}.primary{background:#006a59;color:white;border-color:#006a59}.primary:hover{background:#005249}main{height:calc(100vh - 66px);display:grid;grid-template-columns:300px minmax(0,1fr)}nav{overflow:auto;border-right:1px solid #cdd5d2;background:#fff}summary{padding:13px 15px;border-bottom:1px solid #dedfda;font-weight:bold}small{color:#5a6769;display:block;font-weight:400;overflow-wrap:anywhere}nav button{width:100%;text-align:left;border:0;border-radius:0;padding:8px 12px 8px 24px;font-size:13px}nav button.active{background:#d9efe9;border-left:5px solid #006a59;padding-left:19px;font-weight:bold}article{padding:15px 20px;display:flex;flex-direction:column;gap:9px;min-height:0}h2{font-size:16px;margin:0;overflow-wrap:anywhere}#view{flex:1;min-height:200px;background:#fff;border:1px solid #d2d6d1;border-radius:6px;position:relative;overflow:hidden}svg{display:block;width:100%;height:100%;touch-action:none;cursor:grab}svg g[data-target]{cursor:pointer}svg g[data-target]:hover circle{fill:#f4b833}#tools{position:absolute;right:12px;top:12px;display:flex;gap:5px}#note{flex:1;min-width:200px}footer{justify-content:space-between}#target{color:#005a49;font-weight:bold}#hint{color:#96431a}.key{font-size:12px;color:#455254}#question{font-weight:bold}progress{accent-color:#2dc5a1;max-width:110px}#project{font-size:12px}#choice{font-weight:bold}
+@media(max-width:850px){main{grid-template-columns:1fr;height:auto}nav{max-height:220px}#view{height:52vh;flex:none}}
+</style>
+<header><strong>疑难接线 · 人工验收</strong><span id="total"></span><progress id="progress"></progress>
+<button id="import">导入进度</button><input hidden id="file" type="file" accept=".json"><button class="primary" id="export">导出判定</button></header>
+<main><nav id="list"></nav><article>
+<div><small id="project"></small><h2 id="title"></h2></div>
+<div id="question"></div>
+<div id="view"><svg id="drawing"></svg><div id="tools"><button id="in">＋</button><button id="out">−</button><button id="reset">回到引线</button></div></div>
+<div class="key">红圈为本端针脚，蓝线为待查引线。点击绿色圆圈可选去向，滚轮缩放，拖动平移。局部抽取仅供定位，缺失的图元和跨页关系请以原图为准。</div>
+<div class="line"><span id="target"></span><button id="clear">清除去向</button></div>
+<div class="line"><select id="choice"><option value="">尚未判断</option><option value="connected">确认接至所选端子</option><option value="break">确有断线</option><option value="wrong">接线或编号有误</option><option value="other">其他去向（填写说明）</option><option value="unknown">无法判断</option></select>
+<input id="note" maxlength="1000" placeholder="说明、其他去向或正确编号"><button id="save" class="primary">仅保存本项</button></div>
+<footer><button id="prev">上一项</button><span id="hint" role="status"></span><button id="next">下一项</button></footer>
+<small>仅记录你逐项保存的判定。离开前请导出，之后可导入继续。不会改写图纸或用于训练。</small>
+</article></main>
+<script>
+const groups=/* HOLDOUT */[], all=groups.flat(), $=id=>document.getElementById(id), svg=$("drawing")
+const titles={missing_record:"缺少原生记录",record_number_mismatch:"记录编号待核对",foreign_branch:"外部分支待核对"}
+const questions={missing_record:"这条引线实际接到哪个端子？",record_number_mismatch:"图中接到哪个端子，编号是否有误？",foreign_branch:"这条分支是否连通，实际接到哪个端子？"}
+const state=new Map(), buttons=[], summaries=[]
+let at=0, picks=[], dirty=false, box, drag, changed=false
+const num=i=>String(i+1).padStart(2,"0")
+const label=t=>(t[2]||"未编号")+" · 图块 "+t[3]+" #"+t[4]
+for (const group of groups){
+  const sec=document.createElement("details"), summary=document.createElement("summary"), head=document.createElement("small")
+  sec.append(summary);$("list").append(sec)
+  const first=group[0]
+  head.textContent=first.symbol+" · 针脚 "+first.pin+" · "+first.project.split(/[\\/]/).pop()
+  summaries.push(()=>{summary.textContent=titles[first.reason]+"　"+group.filter(r=>state.has(r.id)).length+" / "+group.length;summary.append(head)})
+  for(const row of group){
+    const i=buttons.length,b=document.createElement("button")
+    b.onclick=()=>openRow(i);buttons.push(b);sec.append(b)
+  }
+}
+function update(){
+  $("total").textContent=groups.length+" 个问题 · 已保存 "+state.size+" / "+all.length
+  $("progress").max=all.length;$("progress").value=state.size
+  summaries.forEach(f=>f())
+  buttons.forEach((b,i)=>{const r=all[i];b.className=i===at?"active":"";b.textContent=(state.has(r.id)?"✓ ":"")+num(i)+"　"+r.sheet+" · 引线 "+r.wire})
+}
+function draw(kind,attrs,parent=svg,text=""){
+  const el=document.createElementNS("http://www.w3.org/2000/svg",kind)
+  for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v)
+  el.textContent=text;parent.append(el);return el
+}
+function show(){svg.setAttribute("viewBox",box.join(" "))}
+function reset(){
+  const r=all[at], [x,y]=r.start, [u,v]=r.end, w=Math.max(38,Math.abs(x-u)+23*r.unit),h=Math.max(24,Math.abs(y-v)+19*r.unit)
+  box=[(x+u-w)/2,(-y-v-h)/2,w,h];show()
+}
+function zoom(scale){
+  if(box[2]*scale<3 || box[2]*scale>800)return
+  box=[box[0]+box[2]*(1-scale)/2,box[1]+box[3]*(1-scale)/2,box[2]*scale,box[3]*scale];show()
+}
+function highlight(){
+  const r=all[at]
+  $("target").textContent=picks.length?"已选去向　"+picks.map(i=>label(r.targets[i])).join("、"):"尚未选择去向，可多选"
+  svg.querySelectorAll("[data-target]").forEach(g=>g.firstChild.setAttribute("fill",picks.includes(+g.dataset.target)?"#ffbd48":"#d5f7e4"))
+}
+function plot(){
+  const r=all[at], k=r.unit
+  svg.replaceChildren()
+  for(const [arr,stroke,width] of [[r.body,"#9ca4a5",.087],[r.lines,"#2a4043",.125],[[[...r.start,...r.end]],"#0674ec",.31]]){
+    draw("path",{d:arr.map(([x,y,u,v])=>"M"+x+" "+(-y)+" L"+u+" "+(-v)).join(" "),stroke,"stroke-width":width*k,fill:"none"})
+  }
+  for(const [x,y] of r.dots)draw("circle",{cx:x,cy:-y,r:.26*k,fill:"#25393e"})
+  for(const [x,y,txt,h,a] of r.labels)draw("text",{x,y:-y,transform:"rotate("+(-a)+" "+x+" "+(-y)+")","font-size":Math.max(.65*k,Math.min(2*k,h*.87)),fill:"#313938"},svg,txt)
+  draw("circle",{cx:r.start[0],cy:-r.start[1],r:.81*k,stroke:"#de492a","stroke-width":.2*k,fill:"none"})
+  r.targets.forEach((t,i)=>{
+    const g=draw("g",{"data-target":i})
+    draw("circle",{cx:t[0],cy:-t[1],r:.53*k,stroke:"#008164","stroke-width":.14*k},g)
+    draw("title",{},g,label(t));g.onclick=()=>{picks=picks.includes(i)?picks.filter(j=>j!==i):[...picks,i];dirty=true;highlight()}
+  })
+  highlight();reset()
+}
+function openRow(i){
+  if(dirty&&!confirm("放弃本项尚未保存的输入？"))return
+  at=i;dirty=false
+  const r=all[at], saved=state.get(r.id)
+  picks=saved?[...saved.picks]:[];$("note").value=saved?.note||"";$("choice").value=saved?.action||""
+  $("project").textContent=r.project
+  $("title").textContent=num(i)+" / "+all.length+"　"+r.filename+"　图块 "+r.insert+" · 针脚 "+r.pin+" · 引线 "+r.wire
+  $("question").textContent=questions[r.reason]
+  $("prev").disabled=i===0;$("next").disabled=i+1===all.length;$("hint").textContent=""
+  update();buttons[i].parentElement.open=true;buttons[i].scrollIntoView({block:"nearest"});plot()
+}
+$("in").onclick=()=>zoom(.75);$("out").onclick=()=>zoom(1.333);$("reset").onclick=reset
+svg.onwheel=e=>{e.preventDefault();zoom(e.deltaY>0?1.15:.87)}
+svg.onpointerdown=e=>{if(e.target.closest("g"))return;drag=[e.clientX,e.clientY,...box];svg.setPointerCapture(e.pointerId)}
+svg.onpointermove=e=>{if(!drag)return;const scale=Math.max(box[2]/svg.clientWidth,box[3]/svg.clientHeight)
+  box[0]=drag[2]-(e.clientX-drag[0])*scale;box[1]=drag[3]-(e.clientY-drag[1])*scale;show()}
+svg.onpointerup=svg.onpointercancel=()=>{drag=null}
+$("prev").onclick=()=>openRow(at-1);$("next").onclick=()=>openRow(at+1)
+$("note").oninput=$("choice").onchange=()=>{dirty=true}
+$("clear").onclick=()=>{picks=[];dirty=true;highlight()}
+$("save").onclick=()=>{
+  const r=all[at],action=$("choice").value,note=$("note").value.trim()
+  if((action==="connected"&&!picks.length)||(action==="other"&&!note)){ $("hint").textContent="请先选择去向或填写说明";return }
+  if(action)state.set(r.id,{action,note,picks:[...picks]});else state.delete(r.id)
+  dirty=false;changed=true;update();$("hint").textContent=action?"已保存第 "+num(at)+" 项":"已清除本项"
+}
+$("export").onclick=()=>{
+  if(dirty){$("hint").textContent="请先保存本项";return}
+  const records=all.filter(r=>state.has(r.id)).map(r=>{const {lines,labels,dots,body,targets,...meta}=r,s=state.get(r.id)
+    return {...meta,...s,destinations:s.picks.map(i=>targets[i])}})
+  const a=document.createElement("a")
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({schema:"lead-holdout-v1",training_eligible:false,records},null,2)],{type:"application/json"}))
+  a.download="疑难接线-人工判定.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);changed=false
+}
+$("import").onclick=()=>$("file").click()
+$("file").onchange=async e=>{
+  try{
+    const json=JSON.parse(await e.target.files[0].text()), next=new Map()
+    if(json.schema!=="lead-holdout-v1")throw Error()
+    for(const r of json.records){
+      const row=all.find(x=>x.id===r.id)
+      if(!row||!Array.isArray(r.picks)||r.picks.some(i=>!Number.isInteger(i)||!row.targets[i])||!r.action||
+         !Array.from($("choice").options).some(o=>o.value===r.action))throw Error()
+      next.set(r.id,{action:r.action,note:String(r.note||""),picks:r.picks})
+    }
+    if((dirty||changed)&&!confirm("用导入记录替换当前判定？"))return
+    dirty=changed=false;state.clear();next.forEach((v,k)=>state.set(k,v));openRow(at)
+  }catch{$("hint").textContent="无法导入，请选择本验收集导出的 JSON"}
+  finally{e.target.value=""}
+}
+window.onbeforeunload=e=>{if(dirty||changed){e.preventDefault();e.returnValue=""}}
+openRow(0)
+</script>
+</html>
