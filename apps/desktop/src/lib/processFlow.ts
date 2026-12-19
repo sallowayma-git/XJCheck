@@ -1,12 +1,12 @@
 import type { CandidateSummary, RecentProject, SidecarEvent } from "../types"
-import { summarizeRanking, updateRanking, type RankingFlow } from "./terminalRanker.ts"
+import { networkOutcome, summarizeRanking, updateRanking, type RankingFlow } from "./terminalRanker.ts"
 
 const stages = [
   ["scan", "扫描图纸", "查找项目与图纸"],
   ["convert", "读取图纸", "转换或复用图纸"],
   ["extract", "图元识别", "提取文字、图块、导线"],
   ["pair", "端子配对", "核对针脚和对端号码"],
-  ["rank", "双模型核对", "核对文字与引线方向"],
+  ["rank", "疑难接线", "仅对规则未解决的引线推理"],
   ["audit", "全局校验", "检查跨页去向与分支"],
   ["render", "端口分流", "结合告警与人工记录"],
 ] as const
@@ -136,6 +136,7 @@ export function describeFlow(flow: ProcessFlow, analyzing: boolean, failure: str
   const expected = complete ? flow.projects.length : flow.expected || inputs.length
   const rank = summarizeRanking(flow.ranking, running, complete, expected)
   const queue = complete ? combinedQueue(flow.projects) : null
+  if (queue) rank.local = networkOutcome(flow.projects.map(p => p.candidate_summary?.network)) ?? rank.local
   const sheets = complete ? flow.projects.reduce((n, p) => n + p.sheet_count, 0)
     : inputs.reduce((n, p) => n + (p.sheets ?? 0), 0)
   const pairs = complete ? flow.projects.reduce((n, p) => n + p.pair_count, 0)

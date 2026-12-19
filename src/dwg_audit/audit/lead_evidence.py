@@ -13,8 +13,9 @@ import math
 
 from dwg_audit.audit.drawn_connector_paths import _NON_WIRE_LAYERS
 from dwg_audit.audit.native_branch_nets import _path
-from dwg_audit.audit.native_component_nets import _component_matches, _geometry, _named_pin
+from dwg_audit.audit.native_component_nets import NativeContactRecords, _component_matches, _geometry, _named_pin
 from dwg_audit.audit.native_pin_binding import EXACT
+from dwg_audit.audit.project_symbol_discovery import CONTACT_TOL
 from dwg_audit.audit.superworks_wire_walk import point_segment_distance
 from dwg_audit.extract.superworks_loggen import _parse_cross_label
 
@@ -138,6 +139,7 @@ class LeadEvidence:
         self.index = index
         self.pages = {}
         self.dots = data.connect_dots
+        self.records = NativeContactRecords(data, index)
         self.routes = defaultdict(list)
         self.pairs = defaultdict(list)
         self.networks = {}
@@ -298,7 +300,56 @@ class LeadEvidence:
                     gap["same_offset"] = dict(wire_handle=wire, marker=list(other_pin.point), endpoint=list(line[side]),
                                               dx=round(delta[0], 6), dy=round(delta[1], 6))
                     break
-            return dict(status="review", reason="peer_gap", gap=gap)
+            review = dict(status="review", reason="peer_gap", gap=gap)
+            port = peer.registered
+            length = math.hypot(port.end_x - port.start_x, port.end_y - port.start_y)
+            gap["marker_length"] = length
+            # Only a single, independently identified terminal may be considered.
+            # The actual line still ends at point. No geometric edge is added.
+            if not (math.isfinite(length) and distance <= .015 * length):
+                return review
+            if .015 * length > CONTACT_TOL and any(
+                    p is not peer and math.dist(p.point, point) <= .015 * length
+                    for owner, pins in self.index.owners.items() if owner[:2] == scope for p in pins):
+                return review
+            binding = item["pin_binding"]
+            pin = self.index.local(item)
+            route, = records
+            native = item.get("native_evidence") or {}
+            if (not pin or not item.get("in_audit_scope") or not native.get("wire_id")
+                    or native.get("terminal_handle") != pin.marker or native.get("port_number") not in (pin.number, None)
+                    or native.get("wire_handle") != handle or (item.get("evidence") or {}).get("competing_primitives")
+                    or binding.get("branch_review") or (binding.get("contact_role") or {}).get("reference_conflict")
+                    or binding.get("component") or pin.owner == peer.owner
+                    or not route.get("source_handle") or not route.get("record_id")
+                    or json.loads(route["wire_handles_json"]) != [handle]):
+                return review
+            check = self.records.check(scope, dict(binding, wire_handle=handle, peer=_location(peer)))
+            if not check or check["status"] != "verified" or check["record_id"] != route["record_id"]:
+                return review
+            # An ordinary strip terminal cannot establish a shared enclosure.
+            # Require an explicit LOGGEN pointer to the local slot instead,
+            # and attest only the physical direction of this single LINE.
+            internal = self.index.device(pin, peer)
+            if not internal and (port.category != "端子" or check.get("reference") != "local"
+                                 or pin.refs.get("label_reference") not in {"zero", "absent"}
+                                 or pin.refs.get("pin_texts") or "invalid" in pin.refs["pin_references"].values()):
+                return review
+            if scope not in self.pages:
+                self.pages[scope] = _Page(self.index, self.dots, scope)
+            page = self.pages[scope]
+            seed = page.geometry.line_id_by_handle.get(handle)
+            if not seed or any(other != seed for other, _ in page.neighbors(seed)):
+                return dict(review, reason="undeclared_branch" if seed else "wire_missing_or_ambiguous")
+            if not _consistent_pairs(item, self.pairs, route, peer):
+                return dict(review, reason="conflicting_pairs")
+            gap.update(unique=True, declared_id=port.record_id)
+            return dict(status="offset", scope="internal_lead" if internal else "physical_lead",
+                        gap=gap, peer=_location(peer), reference=check["reference"],
+                        record_id=route["record_id"], source_handle=route["source_handle"],
+                        wire_handles=[handle], path=[dict(handle=handle, segment=[*ends[0], *ends[1]], junction=None)],
+                        departure=list(ends[hit["wire_side"]]), arrival_side=1 - hit["wire_side"],
+                        electrical_union_eligible=False)
 
     def _strip_pointer(self, scope, peer, check):
         """Verify the terminal strip's own row and pointer, not just the printed name."""
@@ -566,11 +617,19 @@ def trace_candidates(candidates, index, data, pairs, cross_page, *, primitives=(
         peer = trace.get("peer") or {}
         far_site = (*site[:2], peer.get("insert_handle"), peer.get("local_number"), peer.get("port_id"))
         references = [*pending.get(site, ()), *peer_pending.get(far_site, ())]
-        if trace.get("status") == "verified":
+        if trace.get("status") in ("verified", "offset"):
             for link in local.get(site, ()):
                 if not _matches_local_reference(link, b, trace):
                     references.append(dict(sheet_id=link["strip_sheet_id"], row=link.get("strip_row_handle"),
                                            name=link.get("strip_identity"), reason="local_reference_mismatch"))
+        elif trace.get("reason") in {"missing_record", "foreign_branch", "record_number_mismatch",
+                                    "direct_proof_missing", "missing_peer_number"}:
+            hits = item.get("wire_contacts") or []
+            if len(hits) == 1 and hits[0].get("wire_side") in (0, 1):
+                ends = index.line(site[:2], hits[0].get("wire_handle"))
+                if ends:
+                    side = hits[0]["wire_side"]
+                    trace["ray"] = [list(ends[side]), list(ends[1 - side])]
         if references:
             trace["open_references"] = references
         item["lead_trace"] = trace

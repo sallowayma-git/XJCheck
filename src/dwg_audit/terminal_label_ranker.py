@@ -726,3 +726,49 @@ def compare_terminal_labels(artifacts, coverage):
         logging.getLogger(__name__).warning("Local terminal ranking skipped", exc_info=True)
         summary = dict(status="unavailable", ranked=0, agreed=0, different=0)
     return dict(summary, audit_eligible=False, elapsed_ms=round(1000 * (time.perf_counter() - start), 1))
+
+
+def verify_peer_labels(artifacts, cases):
+    """Check the actual reciprocal CAD text at the marker, without scoring alternatives."""
+    sw = artifacts.superworks
+    targets = defaultdict(list)
+    for item in cases:
+        peer = (item.get("lead_trace") or {}).get("peer") or (item.get("pin_binding") or {}).get("peer")
+        if peer and peer.get("port_id"):
+            targets[item["file_id"], item["sheet_id"], peer["port_id"]].append(item)
+    if not targets:
+        return
+    ports = defaultdict(list)
+    owners = defaultdict(set)
+    for port in sw.ports:
+        scope = port.file_id, port.sheet_id
+        if port.pin.get("handle"):
+            owners[*scope, port.pin["handle"]].add(port.instance_path)
+        key = *scope, port.record_id
+        if key in targets:
+            ports[key].append(port)
+    labels = defaultdict(list)
+    for text in artifacts.texts:
+        if text.handle:
+            labels[text.file_id, text.sheet_id, text.handle].append(text)
+    for key, items in targets.items():
+        result = dict(subject="peer", status="no_reference", reason="unverified_reference",
+                      audit_eligible=False, training_eligible=False)
+        if len(ports[key]) == 1:
+            port, = ports[key]
+            refs = sw.native_symbol_refs.get((*key[:2], port.insert_handle))
+            ref = _reference(port)
+            point = _marker(port)
+            if (point and ref and refs and refs.get("visible") and port.marker_handle in refs["point_markers"]
+                    and _direct_or_shared(port, refs) and (port.category != "装置端子"
+                    or len(owners[*key[:2], ref[0]]) == 1)):
+                handle, value = ref
+                matches = labels.get((*key[:2], handle), ())
+                result.update(status="missing_target", native=value, native_handle=handle)
+                if len(matches) == 1 and (label := _label(matches[0])) and label.value == value:
+                    distance = math.dist(point, label.center)
+                    result.update(distance=distance, height=label.height)
+                    if distance <= WINDOW_LIMIT * label.height:
+                        result["status"] = "verified_reference"
+        for item in items:
+            item["label_ranking"] = result

@@ -22,8 +22,18 @@ def _item():
                 lead_trace=dict(status="verified", scope="internal_lead", departure=[0, 0], arrival_side=1, peer=peer,
                     wire_handles=["W"], path=[dict(handle="W", segment=[0, 0, 10, 0])],
                     electrical_union_eligible=False),
-                label_ranking=dict(model="text", status="ranked", subject="peer", native_handle="label",
-                    native="1QD1", top="1QD1", top_handle="label", size=2, native_rank=1, agrees=True, margin=7))
+                label_ranking=dict(status="verified_reference", subject="peer", native_handle="label",
+                                   native="1QD1", distance=2, height=1))
+
+
+def _offset():
+    item = _item()
+    trace = item["lead_trace"]
+    trace["peer"]["point"] = [10, .01]
+    trace.update(status="offset", record_id="R", source_handle="H",
+                 gap=dict(unique=True, declared_id="p1", marker_length=1, distance=.01,
+                          marker=[10, .01], endpoint=[10, 0], registered="1QD1", wire_handle="W"))
+    return item
 
 
 def _supported():
@@ -84,11 +94,10 @@ def test_unrelated_issue_on_same_page_does_not_reopen_a_proven_lead():
 
 
 @pytest.mark.parametrize("change", [
-    dict(agrees=False), dict(top_handle="same_text_wrong_instance"), dict(status="no_reference"),
-    dict(status="tied"), dict(status="missing_target"), dict(symbol_display=True), dict(local_pin=True),
-    dict(native_handle="other"), dict(subject="terminal"), dict(margin=.005), dict(margin=float("nan")),
+    dict(status="no_reference"), dict(status="missing_target"), dict(symbol_display=True), dict(local_pin=True),
+    dict(native_handle="other"), dict(subject="terminal"), dict(distance=10), dict(height=float("nan")),
 ])
-def test_text_challenge_keeps_disagreement_and_near_ties_visible(change):
+def test_missing_or_distant_text_still_reopens_a_rule_result(change):
     item = _supported()
     item["label_ranking"].update(change)
     assert decision.finalize(item, _run(), [], "source")["status"] == "review"
@@ -116,11 +125,12 @@ def test_geometric_proof_is_mandatory_even_if_both_models_like_the_candidate():
 
 
 def test_changing_the_expected_id_and_its_marker_cannot_steer_the_model_input():
-    item = _item()
+    item = _offset()
     rays = []
     layout = SimpleNamespace(field=lambda scope, start, ray: rays.append((scope, start, ray)))
     decision.assess(item, layout, None)
-    item["lead_trace"]["peer"].update(port_id="other", point=[10, .0009])
+    item["lead_trace"]["peer"].update(port_id="other", point=[10, -.01])
+    item["lead_trace"]["gap"].update(declared_id="other", marker=[10, -.01])
     decision.assess(item, layout, None)
     assert rays == [(("F", "S"), [0, 0], (10, 0))] * 2
 
@@ -129,7 +139,11 @@ def test_changing_the_expected_id_and_its_marker_cannot_steer_the_model_input():
     dict(margin=float("nan")), dict(margin=float("inf")), dict(margin=None), dict(size=1),
 ])
 def test_an_incomplete_score_cannot_carry_a_lead_through_import(change):
-    case = _supported()
+    case = _offset()
+    field = lead.Field(("p1", "p2"), ((1,), (-1,)))
+    model = dict(hidden=[[1]], bias=[0], out=[4], version="test")
+    case["candidate_decision"] = decision.assess(case, SimpleNamespace(field=lambda *args: field), model)
+    assert decision.finalize(case, _run(), [], "source")["status"] == "automatic"
     case["candidate_decision"]["lead"].update(change)
     assert decision.finalize(case, _run(), [], "source")["reason"] == "expert_unverified"
 
@@ -139,6 +153,7 @@ def test_a_damaged_trace_is_quarantined_per_candidate(monkeypatch):
     invalid["lead_trace"]["path"] = [{"handle": "W"}]
     layout = SimpleNamespace(field=lambda *args: lead.Field(("p1",), ((1,),)))
     monkeypatch.setattr(lead, "LeadLayout", lambda *args: layout)
+    monkeypatch.setattr(decision, "verify_peer_labels", lambda *a: None)
     result = decision.assess_candidates(SimpleNamespace(superworks=SimpleNamespace()),
                                         SimpleNamespace(ports=[invalid, valid]))
     assert result["supported"] == 1
@@ -147,16 +162,29 @@ def test_a_damaged_trace_is_quarantined_per_candidate(monkeypatch):
     assert valid["candidate_decision"]["status"] == "supported"
 
 
-def test_direction_model_counts_only_compared_fields_even_when_the_experts_disagree(monkeypatch):
-    first, second, untraced = _item(), _item(), _item()
-    second["label_ranking"]["top_handle"] = "different"
-    untraced.pop("lead_trace")
-    field = lead.Field(("p1", "p2"), ((1,), (-1,)))
-    monkeypatch.setattr(lead, "LeadLayout", lambda *args: SimpleNamespace(field=lambda *args: field))
-    monkeypatch.setattr(lead, "bundled_model", lambda: dict(hidden=[[1]], bias=[0], out=[4], version="test"))
-    summary = decision.assess_candidates(SimpleNamespace(superworks=SimpleNamespace()),
-                                        SimpleNamespace(ports=[first, second, untraced]))
-    assert (summary["candidates"], summary["ranked"], summary["supported"]) == (3, 2, 1)
+def test_verified_leads_do_not_consult_either_network(monkeypatch):
+    item = _item()
+    monkeypatch.setattr(decision, "verify_peer_labels", lambda *a: None)
+    monkeypatch.setattr(lead, "bundled_model", lambda: pytest.fail("rule asked model"))
+    summary = decision.assess_candidates(SimpleNamespace(), SimpleNamespace(ports=[item]))
+    assert summary["ranked"] == 0 and summary["supported"] == 1
+    assert "lead" not in item["candidate_decision"]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(marker_length=.65), dict(unique=False), dict(declared_id="other"), dict(distance=.02),
+    dict(marker=[10, .02]), dict(wire_handle="wrong"),
+])
+def test_offsets_fail_closed_even_with_a_confident_direction(changes):
+    item = _offset()
+    item["lead_trace"]["gap"].update(changes)
+    assert decision.assess(item, None, None)["reason"] == "trace_unavailable"
+
+
+def test_single_choice_and_missing_weights_do_not_confirm_a_gap():
+    for ids in [("p1",), ("p1", "p2")]:
+        layout = SimpleNamespace(field=lambda *args: lead.Field(ids, ()))
+        assert decision.assess(_offset(), layout, None)["status"] == "review"
 
 
 @pytest.mark.parametrize("group", ["unresolved", "candidates"])
@@ -236,3 +264,25 @@ def test_a_frame_edge_is_not_a_wire_and_a_crossing_is_not_a_junction():
     assert _overlaps_edge((1, 1, 4, 4), (3, 3, 0, 0))
     assert not _overlaps_edge((1, 1, 4, 4), (4, 4, 5, 5))
     assert not _overlaps_edge((1, 1, 4, 4), (4, 1, 1, 4))
+
+
+def test_ordinary_terminal_requires_a_local_pointer_and_does_not_imply_a_device():
+    case = _offset()
+    case["lead_trace"].update(scope="physical_lead", reference="local")
+    field = lead.Field(("p1", "p2"), ((1,), (-1,)))
+    model = dict(hidden=[[1]], bias=[0], out=[4], version="test")
+    case["candidate_decision"] = decision.assess(case, SimpleNamespace(field=lambda *args: field), model)
+    assert decision.finalize(case, _run(), [], "source")["scope"] == "physical_lead"
+    case["lead_trace"]["reference"] = "peer"
+    assert decision.finalize(case, _run(), [], "source")["status"] == "review"
+
+
+def test_advisory_rays_cannot_prove_a_missing_record():
+    case = _item()
+    case["lead_trace"] = dict(status="review", reason="missing_record", ray=[[0, 0], [10, 0]])
+    field = lead.Field(("p1", "p2"), ((1,), (-1,)))
+    model = dict(hidden=[[1]], bias=[0], out=[4], version="test")
+    layout = SimpleNamespace(field=lambda *args: field, names={(("F", "S"), "p1"): "1QD1"})
+    result = decision.assess(case, layout, model)
+    assert result["lead"]["suggestion"] == "1QD1"
+    assert result["reason"] == "missing_record" and result["status"] == "review"

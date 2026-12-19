@@ -122,7 +122,8 @@ def test_physical_decision_on_one_changed_drawing(originals, tmp_path, monkeypat
     elif fault == "direct_number":
         assert not auto("349CA") and auto("349E1")
     elif fault.startswith("no_"):
-        assert not auto("349CA") and not auto("349E1")
+        assert auto("349CA") and auto("349E1")
+        assert "lead" not in item("349CA")["decision"]
     else:
         assert not auto("349E1") and auto("349CA")
         if fault == "missing_junction":
@@ -155,7 +156,7 @@ def independent_pages(tmp_path_factory):
     "missing_view", "lead_disagrees", "missing_strip", "wrong_strip", "other_marker", "dashed", "dashed_layer",
     "frame", "border_layer", "hidden", "closed_layer", "local_conflict", "remote_conflict",
 ])
-def test_lead_without_a_native_record_requires_independent_views_and_two_experts(
+def test_lead_without_a_native_record_requires_independent_views(
         independent_pages, tmp_path, monkeypatch, change):
     from dwg_audit import terminal_lead_ranker
 
@@ -247,9 +248,9 @@ def test_lead_without_a_native_record_requires_independent_views_and_two_experts
         return  # No observable lead remains at this marker.
     item, = found
     result = finalize(item, run, issues, "source")
-    if change in ("original", "custom_layer"):
+    if change in ("original", "custom_layer", "lead_disagrees"):
         assert result["status"] == "automatic"
-        assert result["lead"]["status"] == result["text"] == "agrees"
+        assert "lead" not in result and result["text"] == "verified"
         trace = item["lead_trace"]
         assert trace["peer"]["identity"] == "5n201" and trace["witness_handle"] == "1E2F8"
         assert trace["witness_sheet"] == "S0024"
@@ -262,7 +263,7 @@ def test_lead_without_a_native_record_requires_independent_views_and_two_experts
     assert not result["electrical_union_eligible"]
 
 
-def test_repeated_displacement_is_a_review_hint_not_permission_to_snap(tmp_path, monkeypatch):
+def test_offset_with_unique_evidence_preserves_the_measured_gap(tmp_path, monkeypatch):
     project = next((Path(__file__).resolve().parents[2] / "test").glob("【出原理图】*/24000 *"), None)
     config = deepcopy(DEFAULT_CONFIG)
     config["runtime"]["profile"] = "production"
@@ -279,16 +280,30 @@ def test_repeated_displacement_is_a_review_hint_not_permission_to_snap(tmp_path,
     original = ezdxf.readfile(files[0].dxf_path)
     monkeypatch.setattr(pipeline, "scan_project", lambda *a, **kw: deepcopy(scan))
     monkeypatch.setattr(pipeline, "convert_source_files", lambda *a, **kw: [])
-    for change in ("original", "moved_second_lead"):
+    for change in ("original", "moved_second_lead", "cut", "unavailable", "different"):
         if change == "moved_second_lead":
             original.entitydb["1C398"].dxf.start += (.004, 0, 0)
             files[0].dxf_path = str(tmp_path / "other-lead.dxf")
             original.saveas(files[0].dxf_path)
+        if change == "cut":
+            line = original.entitydb["102B8"]
+            # Move the actual far end, preserving the local candidate.
+            line.dxf.end = (gap["marker"][0] - .02, gap["marker"][1], 0)
+            files[0].dxf_path = str(tmp_path / "cut.dxf")
+            original.saveas(files[0].dxf_path)
+        if change in ("unavailable", "different"):
+            files[0].dxf_path = str(tmp_path / "other-lead.dxf")
+            monkeypatch.setattr("dwg_audit.terminal_lead_ranker.compare_lead", lambda *a: dict(status=change))
         out, = pipeline.analyze_input_root(project, tmp_path / change, config, logging.getLogger("test"))
         records = read_physical_coverage(out / "findings", kind="port", status="candidate")
         row, = [r for r in records if (r.get("native_evidence") or {}).get("wire_handle") == "102B8"]
-        assert row["candidate_decision"]["status"] == "review"
-        assert row["candidate_decision"]["reason"] == "peer_gap"
+        if change in ("cut", "unavailable", "different"):
+            assert row["candidate_decision"]["status"] == "review"
+            continue
+        assert row["candidate_decision"]["status"] == "supported"
+        assert row["candidate_decision"]["lead"]["status"] == "agrees"
+        assert row["lead_trace"]["status"] == "offset"
+        assert not row["lead_trace"]["electrical_union_eligible"]
         gap = row["lead_trace"]["gap"]
         assert gap["registered"] == "1n902" and gap["distance"] == pytest.approx(.009869)
         if change == "original":
