@@ -496,7 +496,7 @@ def test_series_chain_uses_left_or_right_terminal_chart_column() -> None:
 
 
 def test_series_chain_rejects_backplate_virtual_table_member() -> None:
-    # Backplate virtual-table rows carry their own cross-page scope review
+    # Backplate virtual-table rows carry their own identity review
     # and must never be absorbed into a series chain.
     pairs = [
         _strip_pair("PT1", "S26", "1n2006", "1UD10"),
@@ -506,7 +506,7 @@ def test_series_chain_rejects_backplate_virtual_table_member() -> None:
     assert not is_cross_view_terminal_series_chain(pairs)
     assert build_terminal_series_chains(pairs) == []
     sheets = [_sheet("S26"), _sheet("S30")]
-    assert any(issue.rule_id == "R-MANY-TO-ONE" for issue in build_issues(pairs, [], sheets, _DEFAULT_TEST_CONFIG))
+    assert any(issue.rule_id == "R-TERMINAL-IDENTITY" for issue in build_issues(pairs, [], sheets, _DEFAULT_TEST_CONFIG))
 
 
 def test_series_chain_rejects_non_finite_confidence_member() -> None:

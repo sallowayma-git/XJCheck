@@ -31,10 +31,10 @@ def _by_id(pairs):
 
 
 def test_identity_forms_parse_numeric_alpha_and_bay_forms():
-    assert _bp_identity("1n0503") == {"device": "1n", "row": 3, "form": "numeric"}
-    assert _bp_identity("3-21n532") == {"device": "3-21n", "row": 32, "form": "numeric"}
-    assert _bp_identity("1-25nA24") == {"device": "1-25n", "row": 24, "form": "alpha"}
-    assert _bp_identity("1nP103") == {"device": "1n", "row": 3, "form": "numeric"}
+    assert _bp_identity("1n0503") == {"device": "1n", "row": 3, "form": "numeric", "plugin": "5"}
+    assert _bp_identity("3-21n532") == {"device": "3-21n", "row": 32, "form": "numeric", "plugin": "5"}
+    assert _bp_identity("1-25nA24") == {"device": "1-25n", "row": 24, "form": "alpha", "plugin": "A"}
+    assert _bp_identity("1nP103") == {"device": "1n", "row": 3, "form": "numeric", "plugin": "P1"}
     assert _bp_identity("TD9") is None
     assert _bp_identity("1KLP8-2") is None
 
@@ -161,11 +161,19 @@ def test_no_sw_pairs_returns_input_unchanged():
 
 def test_same_sheet_row_conflict_is_superseded_as_category_J_and_device_conflict_is_not():
     from dwg_audit.audit.superworks_extractor import supersede_backplate_row_misreads
+    from dwg_audit.audit.recognition_coordinator import SharedRecognitionContext
     row_v1 = _bp("PR1", row=2, device="1-7n", right="1-7QD9")
-    row_sw = _sw("PSWR", left="1-7QD9", right="1-7n832")
+    row_sw = _sw("PSWR", left="1-7n832", right="1-7QD9")
+    source_pin = _text("T0741", "32", block="BACKPLATE")
+    source_pin.file_id, source_pin.sheet_id, source_pin.handle = "F0009", "S0009", "OWNER:VIRTUAL:PIN"
+    row_sw.right_text_id = row_v1.right_text_id
+    row_sw.evidence.update(component_submode="superworks_connect_line_port", independent_pin_verification=True,
+                           component_port_text_id="T0741", native_resolution_state="RESOLVED",
+                           superworks={"symbol_handle": "OWNER", "instance_path": "/OWNER"})
     dev_v1 = _bp("PD1", row=1, device="1-1n", right="7n601", sheet="S0010")
     dev_sw = _sw("PSWD", left="7n601", right="7n101", sheet="S0010")
-    pairs, cands = corroborate_backplate_virtual_pairs([row_v1, row_sw, dev_v1, dev_sw])
+    pairs, cands = corroborate_backplate_virtual_pairs([row_v1, row_sw, dev_v1, dev_sw],
+        context=SharedRecognitionContext.create([source_pin]))
     out, ledger = supersede_backplate_row_misreads(pairs, [], cands)
     by = _by_id(out)
     assert by["PR1"].status == "discard"
@@ -182,13 +190,14 @@ def test_same_sheet_row_conflict_is_superseded_as_category_J_and_device_conflict
     assert actions == {"same_sheet_row_conflict": "superseded_category_J", "device_prefix_differs": "candidate_only"}
 
 
-def test_row_misread_supersession_raises_no_issue_and_keeps_no_review_status():
+def test_partial_row_disagreement_alone_cannot_retire_a_connection():
     from dwg_audit.audit.superworks_extractor import supersede_backplate_row_misreads
     row_v1 = _bp("PR1", row=2, device="1-7n", right="1-7QD9")
     row_sw = _sw("PSWR", left="1-7QD9", right="1-7n832")
     pairs, cands = corroborate_backplate_virtual_pairs([row_v1, row_sw])
-    out, _ = supersede_backplate_row_misreads(pairs, [], cands)
-    assert all(p.status != "review" for p in out)
+    out, ledger = supersede_backplate_row_misreads(pairs, [], cands)
+    assert ledger == []
+    assert all(p.status == "pass" for p in out)
     import dwg_audit.audit.superworks_extractor as ext
     assert not hasattr(ext, "build_backplate_row_conflict_issues")
 

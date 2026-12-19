@@ -295,12 +295,11 @@ export function summarizeLocations(views: LocationView[]): string {
 
 function readReasonCodes(issue: IssueSummary): string[] {
   const evidence = issue.evidence ?? {}
-  const raw = Array.isArray(evidence.resolution_reason_codes) ? evidence.resolution_reason_codes : evidence.reason_codes
+  const raw = Array.isArray(evidence.reason_codes) ? evidence.reason_codes : evidence.resolution_reason_codes
   return Array.isArray(raw) ? raw.map((item) => String(item)) : []
 }
 
 /** 后端 superworks_extractor._TRUE_CONFLICTS 中的实际原因码（精确匹配）。 */
-const OVERLAP_REASON_CODES = ["competing_physical_port_instances", "competing_physical_port_identities"]
 const STRIP_REASON_CODES = ["invalid_strip_header_reference", "invalid_strip_connection_reference"]
 const NONRECIPROCAL_REASON_CODES = ["nonreciprocal_label", "nonreciprocal_pin"]
 /** rules.py / component_diagrams.py：缺端的原因为端口无标注（英式拼写 unlabelled）。 */
@@ -431,19 +430,8 @@ export function buildIssueNarrative(
       )
     }
     case "R-SUPERWORKS-CONFLICT": {
-      const overlap = reasons.some((reason) => OVERLAP_REASON_CODES.includes(reason))
       const strip = reasons.some((reason) => STRIP_REASON_CODES.includes(reason))
       const nonreciprocal = reasons.some((reason) => NONRECIPROCAL_REASON_CODES.includes(reason))
-      if (overlap) {
-        const terminal = first?.terminal && first.terminal !== UNNUMBERED_TERMINAL ? first.terminal : ""
-        return build(
-          "review",
-          "请核对",
-          "同一位置有两个重叠的端子图形",
-          `${describeSheet(first)}的${terminal ? ` ${terminal} ` : "一处"}端子位置画了两个重叠的端子图块，其中一个没有编号，程序无法确定它们是否为同一个端子。`,
-          "到图上确认该处只有一个端子；若是重复绘制，删除多余图块或补上端子编号。",
-        )
-      }
       if (strip) {
         return build(
           "review",

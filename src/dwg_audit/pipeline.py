@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import time
+from collections import Counter
 from pathlib import Path
 
 from dwg_audit.audit.line_groups import wire_break_evidence_by_sheet
@@ -96,7 +97,7 @@ def analyze_input_root(
         stage_seconds = {}
         logger.info("Analyzing project root: %s", project_root)
         if event_sink is not None:
-            event_sink.emit("project_started", project_root=str(project_root))
+            event_sink.emit("project_started", project_root=str(project_root), project_count=len(project_roots))
         scan = scan_project(project_root, config=config)
         stage_seconds["scan"] = time.perf_counter() - project_started
         if event_sink is not None:
@@ -139,6 +140,12 @@ def analyze_input_root(
             event_sink=event_sink,
         ) or []
         stage_seconds["convert"] = time.perf_counter() - stage_started
+        if event_sink is not None:
+            # Reused page facts bypass the converter and its per-file events.
+            # Reconcile the live display with the final per-source statuses.
+            statuses = Counter(source.conversion_status for source in scan.manifest.source_files)
+            event_sink.emit("progress", stage="convert", project_root=str(project_root),
+                            file_count=len(scan.manifest.source_files), conversion_counts=dict(statuses))
         stage_started = time.perf_counter()
         extraction_result = extract_cad_artifacts(
             scan,
@@ -169,6 +176,7 @@ def analyze_input_root(
                 project_root=str(project_root),
                 text_count=len(texts),
                 line_count=len(lines),
+                reused_page_count=stage_seconds["reused_page_count"],
                 block_count=len(blocks),
                 polyline_count=len(polylines),
                 warning_count=len(extraction_warnings),
@@ -277,7 +285,7 @@ def analyze_input_root(
             )
             supplemental_table_mappings = []
             from dwg_audit.audit.recognition_coordinator import SharedRecognitionContext
-            shared_context = SharedRecognitionContext.create(audit_texts, wire_break_evidence)
+            shared_context = SharedRecognitionContext.create(audit_texts, wire_break_evidence, lines=audit_lines)
             route_extractors = (
                 ("WireDiagramExtractor", extract_wire_pairs),
                 ("ComponentDiagramExtractor", extract_component_pairs),
@@ -478,12 +486,14 @@ def analyze_input_root(
                 pairs, superworks_supersession, audit_lines, line_groups, audit_texts,
             )
             # Every SW and legacy pair now exists: retire legacy pass/review pairs a same-sheet SW pass repeats.
+            from dwg_audit.audit.terminal_identity import reconcile_backplate_identities
+            pairs = reconcile_backplate_identities(pairs, shared_context)
             from dwg_audit.audit.superworks_extractor import supersede_legacy_duplicates_of_sw
             pairs, superworks_supersession = supersede_legacy_duplicates_of_sw(pairs, superworks_supersession)
             # P2-BACKPLATE: evidence for backplate virtual-table pairs that a same-project SW pass pair corroborates;
             # disagreements become audit-only candidate rows (no status change).
             from dwg_audit.audit.superworks_extractor import corroborate_backplate_virtual_pairs
-            pairs, sw_backplate_contradictions = corroborate_backplate_virtual_pairs(pairs)
+            pairs, sw_backplate_contradictions = corroborate_backplate_virtual_pairs(pairs, context=shared_context)
             from dwg_audit.audit.superworks_extractor import supersede_backplate_row_misreads
             pairs, superworks_supersession = supersede_backplate_row_misreads(pairs, superworks_supersession, sw_backplate_contradictions)
 
@@ -500,8 +510,15 @@ def analyze_input_root(
                 pairs,
                 authoritative_component_pairs,
             )
+            from dwg_audit.audit.drawn_connector_paths import extract_drawn_connector_paths
+            extract_drawn_connector_paths(
+                audit_pages, audit_texts, audit_lines, primitive_segments,
+                superworks.connect_dots if superworks is not None else (), line_groups, pairs,
+            )
             from dwg_audit.audit.recognition_coordinator import finalize_evidence
             pairs = finalize_evidence(pairs, shared_context)
+            from dwg_audit.audit.native_component_nets import bind_component_nets
+            bind_component_nets(superworks, audit_lines)
             stage_seconds["merge"] = time.perf_counter() - stage_started
 
         if current_page_facts is not None:
@@ -569,6 +586,7 @@ def analyze_input_root(
             superworks=superworks,
             superworks_supersession=superworks_supersession,
             sw_backplate_contradictions=sw_backplate_contradictions,
+            terminal_port_bindings=terminal_port_bindings,
         )
         # 把 PageClassification 和 table_mappings 透传给 artifacts 写入层
         artifacts_page_classifications = classifications
@@ -581,6 +599,7 @@ def analyze_input_root(
             page_classifications=artifacts_page_classifications,
             table_mappings=artifacts_table_mappings,
             extraction_gate=extraction_gate,
+            event_sink=event_sink,
         )
         _write_sw_wire_routes(project_dir, superworks, logger)
         stage_seconds["write"] = time.perf_counter() - stage_started

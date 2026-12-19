@@ -179,6 +179,8 @@ class LineEntity:
     bbox_max_x: float
     bbox_max_y: float
     source_block_name: str | None = None
+    dxf_visible: bool | None = None
+    native_wire_style: str | None = None
 
 
 @dataclass(slots=True)
@@ -454,6 +456,7 @@ class ProjectArtifacts:
     superworks_supersession: list[dict[str, Any]] = field(default_factory=list)
     # P2-BACKPLATE: audit-only candidates where a backplate virtual-table pass pair disagrees with SuperWORKS.
     sw_backplate_contradictions: list[dict[str, Any]] = field(default_factory=list)
+    terminal_port_bindings: list[TerminalPortBinding] = field(default_factory=list)
 
 
 @dataclass(slots=True)

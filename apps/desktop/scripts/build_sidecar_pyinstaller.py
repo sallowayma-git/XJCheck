@@ -29,6 +29,9 @@ def _spec_source(
     # pulled as optional/transitive tooling (ezdxf drawing addons, typer pretty CLI,
     # pandas Styler, openpyxl optional backends, declared-but-unused networkx).
     excludes = [
+        # The offline trainer and training inputs are not required for inference.
+        "dwg_audit.report.train_terminal_ranker",
+        "dwg_audit.report.train_lead_ranker",
         # Desktop does not ship Streamlit UI.
         "streamlit",
         "matplotlib",
@@ -91,10 +94,10 @@ def _spec_source(
         "numpy.tests",
         "numpy.testing",
         "networkx.tests",
-        # setuptools is large and not needed at runtime for frozen apps.
+        # Leave distutils to PyInstaller's pre-safe-import alias hook.
+        # Excluding it directly conflicts with the Python 3.12 vendored alias.
         "setuptools",
         "pkg_resources",
-        "distutils",
     ]
 
     # Only force packages that desktop audit actually imports.
@@ -128,6 +131,12 @@ def _spec_source(
         "dwg_audit.desktop.preview",
         "dwg_audit.desktop.sidecar",
         "dwg_audit.desktop.state_store",
+        "dwg_audit.terminal_label_ranker",
+        "dwg_audit._terminal_weights",
+        "dwg_audit.terminal_lead_ranker",
+        "dwg_audit._lead_weights",
+        "dwg_audit.candidate_decision",
+        "dwg_audit.audit.lead_evidence",
         "dwg_audit.readers.oda_process",
         "dwg_audit.readers.oda_worker",
     ]

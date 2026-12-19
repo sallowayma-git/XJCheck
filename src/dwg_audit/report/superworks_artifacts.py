@@ -10,7 +10,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from dwg_audit.audit.superworks_cross_page import build_cross_page_links, short_bridge_pairs
+from dwg_audit.audit.cross_page_native_targets import native_target_ports
+from dwg_audit.audit.superworks_cross_page import build_cross_page_links, short_bridge_pairs, verified_short_bridges
 from dwg_audit.audit.superworks_device_internal import build_device_internal_links, split_terminal_wires, wire_keys_from_lines, wire_members_of_links
 from dwg_audit.domain.models import SwSymbolInstance, SwPort, SwStripRow, SwPartInstance, SwConnectLabel, SwConnectDot
 
@@ -35,6 +36,16 @@ def write_superworks_artifacts(artifacts, findings_dir, *, compact=False):
         rows=[]
         for item in getattr(data,attr):
             row=asdict(item)
+            if attr == "symbols" and item.category in ("端子", "装置端子"):
+                # Retain the physical marker and *original* slot evidence for
+                # offline comparison. SwPort.pin may already carry a sibling's
+                # shared display value. Leave all live audit objects untouched.
+                raw = getattr(data, "native_symbol_refs", {}).get((item.file_id, item.sheet_id, item.insert_handle))
+                keys = ("visible", "point_markers", "label_reference", "pin_references")
+                if raw and all(k in raw for k in keys) and item.instance_path == "/" + item.insert_handle:
+                    row["validation"]["terminal_evidence"] = {key: raw[key] for key in keys}
+                    if raw.get("exclusive_label_handle"):
+                        row["validation"]["terminal_evidence"]["exclusive_label_handle"] = raw["exclusive_label_handle"]
             row["project_id"]=artifacts.scan.manifest.project_id
             for key,value in row.items():
                 if isinstance(value,(list,dict,tuple)):
@@ -287,7 +298,10 @@ def write_superworks_artifacts(artifacts, findings_dir, *, compact=False):
             "note":"WIRE-BREAK: symbol bodies cut line groups; unknown rows keep their legacy decision and are listed for review"},
         "cross_page":{"stats":cross_page["stats"],"link_count":len(cross_page["links"]),
             "candidate_counts":dict(Counter(c["candidate"] for c in cross_page["candidates"])),
-            "note":"continuity links count as coverage in port_coverage_with_continuity only; they create no pairs"},
+            "unresolved_count":len(cross_page["unresolved"]),
+            "native_links_by_resolution":dict(Counter(
+                r["native_resolution"] for r in cross_page["links"] if "native_resolution" in r)),
+            "note":"verified reference disagreements feed the ordinary audit; continuity links create no pairs"},
         "strip_agreement":{"counts":dict(Counter(r["status"] for r in comparisons)),"by_side_branch":_agreement_by_slot(comparisons),"comparisons":comparisons},
         "dictionary":data.dictionary,"timing":{"extraction_seconds":data.extraction_seconds,"recognition_seconds":data.recognition_seconds},
         "pin_resolution_counts":data.pin_resolution_counts,
@@ -307,6 +321,7 @@ def write_superworks_artifacts(artifacts, findings_dir, *, compact=False):
         summary["strip_agreement"].pop("comparisons")
         summary["strip_agreement"]["details_artifact"] = "sw_strip_agreement.parquet"
     (findings_dir/"superworks_summary.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
+    return cross_page, device_internal
 
 
 def _coverage_by_page(rows,pages):
@@ -334,14 +349,23 @@ def _cross_page_continuity(artifacts,data):
     """Continuity links of the terminal-strip cross-page references (see audit/superworks_cross_page.py)."""
     pages=getattr(getattr(artifacts,"scan",None),"pages",[]) or []
     strips=[{"record_id":r.record_id,"sheet_id":r.sheet_id,"file_id":r.file_id,"endpoint_identity":r.endpoint_identity,
-        "connections":r.connections,"cross_page_refs":r.cross_page_refs} for r in getattr(data,"strip_rows",[]) or []]
+        "connections":r.connections,"cross_page_refs":r.cross_page_refs,"row_handle":r.row_handle,
+        "verified_strip":(r.validation or {}).get("reciprocal_ok") is True
+        and (r.validation or {}).get("handle_resolved") is True
+        and not (r.validation or {}).get("header_mismatch")} for r in getattr(data,"strip_rows",[]) or []]
     ports=[{"record_id":p.record_id,"file_id":p.file_id,"sheet_id":p.sheet_id,"insert_handle":p.insert_handle,
         "port_number":p.port_number,"endpoint_identity":p.endpoint_identity,"category":p.category,
         "has_wire_contact":bool(p.wire_contacts)} for p in getattr(data,"ports",[]) or []]
     pairs=[]
     for pair in artifacts.pairs:
-        sw=(getattr(pair,"evidence",None) or {}).get("superworks") or {}
+        evidence=getattr(pair,"evidence",None) or {}
+        sw=evidence.get("superworks") or {}
+        mapping=evidence.get("table_mapping") or {}
         pairs.append({"pair_id":pair.pair_id,"status":getattr(pair,"status",None),"sheet_id":getattr(pair,"sheet_id",None),
+            "verified_strip_pair": pair.status == "pass" and evidence.get("source") == "superworks"
+            and mapping.get("endpoint_column_authority") == "superworks_reciprocal_row_reference"
+            and not evidence.get("sw_conflicts"),
+            "strip_row_id":sw.get("row_id"),
             "left_value":getattr(pair,"left_value",None),"right_value":getattr(pair,"right_value",None),
             "left_text_id":getattr(pair,"left_text_id",None),"right_text_id":getattr(pair,"right_text_id",None),
             "left_port_ids":list((sw.get("left") or {}).get("port_ids") or []),"right_port_ids":list((sw.get("right") or {}).get("port_ids") or [])})
@@ -352,11 +376,34 @@ def _cross_page_continuity(artifacts,data):
     bridge_lines=[{"file_id":l.file_id,"x0":l.start_x,"y0":l.start_y,"x1":l.end_x,"y1":l.end_y}
         for l in getattr(artifacts,"lines",[]) or []]
     bridges=short_bridge_pairs(bridge_rows,bridge_lines)
-    return build_cross_page_links(strips,ports,pairs,page_rows,bridges=bridges)
+    anchored_rows = [
+        {**row, "x": (strip.row or {}).get("anchor_x")}
+        for row, strip in zip(bridge_rows, getattr(data, "strip_rows", ()))
+    ]
+    lines, circles = [], []
+    for primitive in getattr(artifacts, "primitive_segments", ()) or ():
+        if primitive.primitive_kind not in ("LINE", "CIRCLE") or primitive.definition_name or not primitive.visible:
+            continue
+        geometry = json.loads(primitive.world_geometry_json)
+        anchor = {"file_id": primitive.file_id, "handle": primitive.entity_handle}
+        if primitive.primitive_kind == "LINE" and "start" in geometry and "end" in geometry:
+            lines.append({**anchor, "x0": geometry["start"][0], "y0": geometry["start"][1],
+                          "x1": geometry["end"][0], "y1": geometry["end"][1]})
+        if primitive.primitive_kind == "CIRCLE" and "center" in geometry and "radius" in geometry:
+            circles.append({**anchor, "x": geometry["center"][0], "y": geometry["center"][1],
+                            "radius": geometry["radius"]})
+    blocks=[{"file_id":b.file_id,"insert_handle":b.handle} for b in getattr(artifacts,"blocks",[]) or []]
+    return build_cross_page_links(
+        strips, ports, pairs, page_rows, bridges,
+        inserts=[*blocks, *getattr(data, "cross_page_native_inserts", ())],
+        native_ports=native_target_ports(data, getattr(artifacts, "lines", ()) or ()),
+        verified_bridges=verified_short_bridges(anchored_rows, lines, circles),
+    )
 
 
 def _write_cross_page_tables(findings_dir,cross_page):
-    for name,records in (("sw_cross_page_links",cross_page["links"]),("sw_cross_page_candidates",cross_page["candidates"])):
+    for name,records in (("sw_cross_page_links",cross_page["links"]),("sw_cross_page_candidates",cross_page["candidates"]),
+                         ("sw_cross_page_unresolved",cross_page["unresolved"])):
         rows=[{key:(json.dumps(value,ensure_ascii=False) if isinstance(value,(list,dict)) else value) for key,value in record.items()} for record in records]
         frame=pd.DataFrame(rows) if rows else pd.DataFrame(columns=["link_id"])
         frame.to_parquet(findings_dir/f"{name}.parquet",index=False)

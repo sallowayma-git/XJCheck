@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 
 import pandas as pd
 import pytest
 
+from dwg_audit.candidate_ranker import load_weights, rank_candidates
+from dwg_audit.report.candidate_ranking import CANDIDATE_SCHEMA, export_samples, fit_weights, main as ranking_main
 from dwg_audit.report.electrical_connection_review_pack import MACHINE_PROPOSED
 from dwg_audit.report.electrical_connection_review_pack import SCHEMA_VERSION
 from dwg_audit.report.electrical_connection_review_pack import build_electrical_connection_proposals
+from dwg_audit.report.electrical_connection_review_pack import consume_electrical_connection_review_pack
 from dwg_audit.report.electrical_connection_review_pack import validate_electrical_connection_review_pack
 from dwg_audit.report.electrical_connection_review_pack import write_electrical_connection_review_pack
 
@@ -161,6 +165,152 @@ def test_heldout_split_is_marked_evaluation_only(tmp_path: Path) -> None:
     assert result["manifest"]["heldout_evaluation_only"] is True
     assert result["manifest"]["heldout_usage"] == "evaluation_only_never_tuning"
     assert all(row["heldout_evaluation_only"] is True for row in result["proposals"])
+
+
+@pytest.fixture
+def candidate_feedback(tmp_path: Path) -> tuple[dict, dict, dict]:
+    project = _project_bundle(tmp_path)
+    pack_dir = tmp_path / "pack"
+    write_electrical_connection_review_pack(
+        project, project_id="P010", split="training_candidate", output_dir=pack_dir, max_proposals=20
+    )
+    proposals_path = pack_dir / "proposals.json"
+    payload = json.loads(proposals_path.read_text(encoding="utf-8"))
+    decisions = {"XPM-1": ("NOT_CONNECTED", -0.5), "XPM-2": ("CONNECTED", 0.5)}
+    candidates = []
+    for row in payload["proposals"]:
+        match = row["payload"].get("match_id")
+        if match in decisions:
+            row["human_decision"], feature = decisions[match]
+            candidates.append({
+                "candidate_id": match,
+                "proposal_id": row["proposal_id"],
+                "eligible": True,
+                "features": [feature],
+                "evidence_ref": row["evidence_refs"][0],
+            })
+    proposals_path.write_text(json.dumps(payload), encoding="utf-8")
+    consumption = consume_electrical_connection_review_pack(
+        pack_dir, reviewer="reviewer", reviewed_at="2026-12-14T12:00:00+00:00"
+    )
+    assert consumption["valid"] is True
+    ledger = json.loads((pack_dir / "human_decision_ledger.json").read_text(encoding="utf-8"))
+    snapshot = {
+        "schema_version": CANDIDATE_SCHEMA,
+        "project_id": "P010",
+        "split": "training_candidate",
+        "feature_names": ["relative_geometry"],
+        "groups": [{
+            "endpoint": {
+                "project_id": "P010",
+                "file_id": "F001",
+                "sheet_id": "S001",
+                "instance_path": "INSERT-1/INSERT-2",
+                "marker_handle": "H1",
+            },
+            "family": "CROSS_PAGE_ENDPOINT_MATCH",
+            "candidate_set_complete": True,
+            "candidates": candidates,
+        }],
+    }
+    return snapshot, ledger, consumption
+
+
+def test_offline_ranker_uses_explicit_reviewed_comparisons(
+    candidate_feedback: tuple[dict, dict, dict], tmp_path: Path
+) -> None:
+    samples = export_samples(*candidate_feedback)
+    sample, = samples["samples"]
+    assert sample["endpoint_key"] == ["P010", "F001", "S001", "INSERT-1/INSERT-2", "H1"]
+    assert sample["selected_candidate_id"] == "XPM-2"
+    assert {row["candidate_id"]: row["label"] for row in sample["candidates"]} == {"XPM-1": 0, "XPM-2": 1}
+    model = fit_weights([samples], sample["family"])
+    assert model["comparison_count"] == 1
+    artifact = tmp_path / "weights.json"
+    artifact.write_text(json.dumps(model), encoding="utf-8")
+    weights = load_weights(artifact, sample["family"], ("relative_geometry",))
+    assert rank_candidates(weights, ((-0.5,), (0.5,))) == [1, 0]
+    assert rank_candidates(weights, ((0.5,), (0.5,))) == [0, 1]
+    with pytest.raises(ValueError, match="schema"):
+        load_weights(artifact, sample["family"], ("different_feature",))
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("missing", "unreviewed_candidate"),
+        ("ambiguous", "indeterminate_review"),
+        ("deferred", "indeterminate_review"),
+        ("second_positive", "requires_one_selected_candidate"),
+        ("no_positive", "requires_one_selected_candidate"),
+        ("changed_evidence", "candidate_evidence_mismatch"),
+        ("hard_excluded", "invalid_candidate"),
+        ("incomplete", "incomplete_candidate_set"),
+    ],
+)
+def test_offline_export_skips_invalid_or_incomplete_groups(
+    candidate_feedback: tuple[dict, dict, dict], change: str, reason: str
+) -> None:
+    snapshot, ledger, consumption = candidate_feedback
+    group = snapshot["groups"][0]
+    first = next(candidate for candidate in group["candidates"] if candidate["candidate_id"] == "XPM-1")
+    if change == "missing":
+        first["proposal_id"] = "pending-proposal"
+    elif change == "changed_evidence":
+        first["evidence_ref"] = {"artifact": "findings/wrong-run.parquet"}
+    elif change == "hard_excluded":
+        first["eligible"] = False
+    elif change == "incomplete":
+        group["candidate_set_complete"] = False
+    else:
+        decisions = {
+            "ambiguous": ("XPM-1", "AMBIGUOUS"),
+            "deferred": ("XPM-1", "DEFER"),
+            "second_positive": ("XPM-1", "CONNECTED"),
+            "no_positive": ("XPM-2", "NOT_CONNECTED"),
+        }
+        match, decision = decisions[change]
+        row = next(row for row in ledger["decisions"] if row["payload"]["match_id"] == match)
+        row["human_decision"] = decision
+    output = export_samples(snapshot, ledger, consumption)
+    assert output["samples"] == []
+    assert output["rejected_groups_by_reason"] == {reason: 1}
+
+
+def test_offline_ranker_respects_project_split_and_ledger_validity(
+    candidate_feedback: tuple[dict, dict, dict]
+) -> None:
+    snapshot, ledger, consumption = candidate_feedback
+    with pytest.raises(ValueError, match="did not pass validation"):
+        export_samples(snapshot, ledger, {**consumption, "valid": False})
+    validation = export_samples(
+        {**snapshot, "split": "validation"}, {**ledger, "split": "validation"}, {**consumption, "split": "validation"}
+    )
+    with pytest.raises(ValueError, match="training_candidate"):
+        fit_weights([validation], validation["samples"][0]["family"])
+    with pytest.raises(ValueError, match="split"):
+        export_samples({**snapshot, "split": "heldout_test"}, ledger, consumption)
+
+
+def test_offline_ranker_cli_exports_fits_and_ranks(
+    candidate_feedback: tuple[dict, dict, dict], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot, _, _ = candidate_feedback
+    snapshot_path = tmp_path / "candidates.json"
+    weights_path = tmp_path / "weights.json"
+    samples_path = tmp_path / "samples.json"
+    ranked_path = tmp_path / "ranked.json"
+    snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+    family = snapshot["groups"][0]["family"]
+    for command in (
+        ["export", str(snapshot_path), str(tmp_path / "pack"), "--output", str(samples_path)],
+        ["fit", family, str(samples_path), "--output", str(weights_path)],
+        ["rank", family, str(weights_path), str(snapshot_path), "--output", str(ranked_path)],
+    ):
+        monkeypatch.setattr(sys, "argv", ["candidate_ranking", *command])
+        ranking_main()
+    ranked, = json.loads(ranked_path.read_text(encoding="utf-8"))
+    assert ranked["ranked_candidate_ids"] == ["XPM-2", "XPM-1"]
 
 
 def _project_bundle(tmp_path: Path) -> Path:

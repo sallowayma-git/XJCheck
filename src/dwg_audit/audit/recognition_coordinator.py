@@ -33,11 +33,12 @@ class SharedRecognitionContext:
     native_text_claims: dict = field(default_factory=dict)
     supplemental_for: dict = field(default_factory=dict)
     text_facts: dict = field(default_factory=dict)
+    line_facts: dict = field(default_factory=dict)
     native_instance_claims: dict = field(default_factory=dict)
     port_indexes: dict = field(default_factory=dict)
 
     @classmethod
-    def create(cls, texts, wire_break_evidence=None):
+    def create(cls, texts, wire_break_evidence=None, *, lines=()):
         started = perf_counter()
         by_sheet = defaultdict(list)
         text_facts = {}
@@ -45,7 +46,8 @@ class SharedRecognitionContext:
             by_sheet[text.sheet_id].append(text)
             text_facts[(text.file_id, text.sheet_id, text.text_id)] = text
         result = cls(text_indexes={sid: TextSpatialIndex(rows) for sid, rows in by_sheet.items()},
-                     path_checkers=path_body_checkers(wire_break_evidence), text_facts=text_facts)
+                     path_checkers=path_body_checkers(wire_break_evidence), text_facts=text_facts,
+                     line_facts={(line.file_id, line.sheet_id, line.line_id): line for line in lines})
         result.seconds["indexes"] = perf_counter() - started
         result.counts["text_indexes_built"] = len(by_sheet)
         return result
@@ -64,13 +66,17 @@ class SharedRecognitionContext:
         return self.route_groups[key]
 
     def accept_native(self, pairs, observations):
+        from dwg_audit.audit.terminal_identity import native_pin_is_verified
         self.native_pairs = pairs
         self.closed_groups = {(p.sheet_id, p.line_group_id) for p in pairs
-            if p.line_group_id and NATIVE_DISPATCH.get(p.evidence.get("native_resolution_state")) in {"retain", "report", "exclude"}}
+            if p.line_group_id and NATIVE_DISPATCH.get(p.evidence.get("native_resolution_state")) in {"retain", "report", "exclude"}
+            and (p.evidence.get("native_resolution_state") != "RESOLVED" or native_pin_is_verified(p))}
         self.closed_groups.update((r["sheet_id"], r["line_group_id"]) for r in observations
             if r.get("state") in {"EXCLUDED", "CONFIRMED_CONFLICT"} and r.get("line_group_id"))
         for pair in pairs:
             if pair.evidence.get("native_resolution_state") != "RESOLVED" or not pair.left_value or not pair.right_value:
+                continue
+            if not native_pin_is_verified(pair):
                 continue
             sw = pair.evidence.get("superworks") or {}
             ids = []
@@ -109,22 +115,18 @@ class ScopedPairIds(IdFactory):
         claim = SimpleNamespace(left_value=left_value, right_value=right_value)
         if kind in {"component_mapping", "ordinary_pair"}:
             from dwg_audit.audit.superworks_extractor import _ends_equivalent
+            from dwg_audit.audit.terminal_identity import virtual_owner
             for pin_id, external_id in ((left_text_id, right_text_id), (right_text_id, left_text_id)):
                 pin = self.context.text_facts.get((page.file_id, page.sheet_id, pin_id))
                 external = self.context.text_facts.get((page.file_id, page.sheet_id, external_id))
                 if pin is None or external is None or ":VIRTUAL:" not in pin.handle:
                     continue
-                handle = pin.handle.split(":VIRTUAL:", 1)[0]
+                handle = virtual_owner(pin.handle)
                 for fixed in self.context.native_instance_claims.get((page.file_id, page.sheet_id, handle, external_id), []):
                     number = str(port_number or pin.normalized_text).strip()
                     fixed_number = str((fixed.evidence.get("superworks") or {}).get("port_number") or "")
                     same_pin = number.isdigit() and fixed_number.isdigit() and int(number) == int(fixed_number)
-                    sw = fixed.evidence.get("superworks") or {}
-                    border_candidate = (line_group is not None and
-                        {str(layer).upper() for layer in line_group.layer_hints} == {"BORDER"} and
-                        sw.get("connect_line_geometry_unique") and sw.get("connect_line_id") and
-                        sw["connect_line_id"] not in line_group.member_line_ids)
-                    if _pair_endpoints_equivalent(claim, fixed) or ((same_pin or border_candidate) and _ends_equivalent(external.normalized_text, fixed.right_value)):
+                    if same_pin and _ends_equivalent(external.normalized_text, fixed.right_value):
                         self.context.counts["v1_structured_claims_skipped"] += 1
                         return False
         def covered(fixed):
@@ -151,6 +153,7 @@ class ScopedPairIds(IdFactory):
 def finalize_evidence(pairs, context):
     """Admit producer facts, preserve fixed SW sides, and keep draft geometry out of pass."""
     from dwg_audit.audit.superworks_extractor import _identities_agree, _true_conflicts
+    from dwg_audit.audit.terminal_identity import backplate_identity, native_pin_is_verified
     for pair in pairs:
         evidence = pair.evidence or {}
         pair.evidence = evidence
@@ -158,6 +161,10 @@ def finalize_evidence(pairs, context):
             evidence["recognition_state"] = "EXCLUDED"
             continue
         conflicts = _true_conflicts(evidence.get("sw_conflicts") or [])
+        terminal_identity = backplate_identity(pair)
+        if terminal_identity is not None:
+            evidence["terminal_identity"] = terminal_identity
+            evidence["local_relation_state"] = "RESOLVED" if terminal_identity["local_relation_verified"] else "INCOMPLETE"
         sw = evidence.get("superworks") or {}
         partial = sw.get("partial") or sw.get("validation_only")
         if partial:
@@ -188,11 +195,16 @@ def finalize_evidence(pairs, context):
         if any(p.get("source") == "reciprocal_cad_label_and_terminal_geometry" for p in physical):
             context.counts["verified_v2_geometry_bindings"] += 1
             evidence["engine_contributors"] = ["v1", "v2"] + (["superworks"] if sw else [])
+        native_unverified = not native_pin_is_verified(pair)
         if conflicts:
             state = "CONFIRMED_CONFLICT"
+        elif evidence.get("terminal_identity_conflicts"):
+            state = "AMBIGUOUS"
+        elif terminal_identity is not None and terminal_identity["state"] != "RESOLVED":
+            state = "INCOMPLETE"
         elif not pair.left_value or not pair.right_value:
             state = "INCOMPLETE"
-        elif draft or evidence.get("engine_evidence_conflicts") or pair.status != "pass":
+        elif native_unverified or draft or evidence.get("engine_evidence_conflicts") or pair.status != "pass":
             state = "AMBIGUOUS"
         else:
             state = "RESOLVED"

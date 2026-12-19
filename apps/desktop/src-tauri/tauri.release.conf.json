@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "resources": {
+      "resources/sidecar/dwg-audit-sidecar.exe": "sidecar/dwg-audit-sidecar.exe",
+      "resources/oda/ODAFileConverter.exe": "oda/ODAFileConverter.exe",
+      "resources/oda/qt.conf": "oda/qt.conf",
+      "resources/oda/*.dll": "oda/",
+      "resources/oda/*.tx": "oda/",
+      "resources/oda/platforms/qwindows.dll": "oda/platforms/qwindows.dll"
+    }
+  }
+}

@@ -68,6 +68,7 @@ from dwg_audit.audit.failure_queue import build_failure_queue
 from dwg_audit.audit.failure_queue import summarize_failure_queue
 from dwg_audit.extract.scale_evidence import build_project_scale_evidence
 from dwg_audit.report.canonical_scene_artifacts import write_canonical_scene_artifacts
+from dwg_audit.report.physical_coverage import DETAILS_NAME, write_physical_coverage
 from dwg_audit.report.shadow_gap_triage import build_shadow_gap_triage
 from dwg_audit.report.symbol_review_artifacts import write_symbol_review_artifacts
 from dwg_audit.utils.config import resolve_report_formats
@@ -106,6 +107,8 @@ _FINDINGS_FRAME_NAMES = (
     "sw_symbols", "sw_ports", "sw_strip_rows", "sw_part_instances",
     "sw_connect_labels", "sw_connect_dots", "superworks_supersession", "sw_port_coverage",
     "sw_resolution_observations", "sw_strip_agreement", "sw_device_internal_links",
+    "sw_cross_page_links", "sw_cross_page_candidates", "sw_cross_page_unresolved",
+    "sw_wire_routes",
 )
 _PRODUCTION_CORE_FINDINGS_NAMES = frozenset(
     {
@@ -119,6 +122,7 @@ _PRODUCTION_CORE_FINDINGS_NAMES = frozenset(
         "pairs.parquet",
         "text_assignments.parquet",
         "entity_coverage_summary.parquet",
+        DETAILS_NAME,
         "findings.json",
         "findings.md",
         "runtime_profile.json",
@@ -126,6 +130,7 @@ _PRODUCTION_CORE_FINDINGS_NAMES = frozenset(
         "sw_part_instances.parquet", "sw_connect_labels.parquet", "sw_connect_dots.parquet",
         "superworks_supersession.parquet", "sw_port_coverage.parquet", "superworks_summary.json",
         "sw_resolution_observations.parquet", "sw_strip_agreement.parquet",
+        "sw_cross_page_links.parquet", "sw_cross_page_candidates.parquet", "sw_cross_page_unresolved.parquet",
     }
 )
 _ISSUE_STRUCTURED_COLUMNS = ("evidence", "related_pair_ids", "sheet_ids", "values", "evidence_refs")
@@ -496,6 +501,7 @@ def _write_production_core_artifacts(
     table_mappings: list[dict[str, Any]] | None,
     extraction_gate_payload: dict[str, Any] | None,
     persist_page_findings: bool,
+    event_sink=None,
 ) -> Path:
     """Persist the frames required by the desktop workflow before shadow work.
 
@@ -528,7 +534,11 @@ def _write_production_core_artifacts(
     coverage_frame.to_parquet(findings_dir / "entity_coverage_summary.parquet", index=False)
     core_frame_names.extend(["text_assignments", "entity_coverage_summary"])
     from dwg_audit.report.superworks_artifacts import write_superworks_artifacts
-    write_superworks_artifacts(artifacts, findings_dir, compact=True)
+    sw_audit = write_superworks_artifacts(artifacts, findings_dir, compact=True)
+    physical_coverage_summary = write_physical_coverage(
+        artifacts, findings_dir, sw_audit=sw_audit,
+        config=config, page_classifications=page_classifications, event_sink=event_sink,
+    )
     findings_payload = _build_findings_payload(
         artifacts,
         config=config,
@@ -537,6 +547,7 @@ def _write_production_core_artifacts(
         extraction_gate=extraction_gate_payload,
         runtime_profile="production",
         entity_coverage_summary=coverage_payload,
+        physical_coverage_summary=physical_coverage_summary,
     )
     if persist_page_findings:
         page_findings_dir = findings_dir / "page_findings"
@@ -582,6 +593,7 @@ def write_project_artifacts(
     page_classifications: dict[str, PageClassification] | None = None,
     table_mappings: list[dict[str, Any]] | None = None,
     extraction_gate: Any | None = None,
+    event_sink=None,
 ) -> Path:
     project_dir = _project_artifact_directory(output_dir, artifacts.scan.manifest.project_id)
     findings_dir = project_dir / "findings"
@@ -623,6 +635,7 @@ def write_project_artifacts(
             table_mappings=table_mappings,
             extraction_gate_payload=extraction_gate_payload,
             persist_page_findings=persist_page_findings,
+            event_sink=event_sink,
         )
         _clear_directory_contents(project_dir / "audit")
         return written_project_dir
@@ -1419,6 +1432,12 @@ def write_project_artifacts(
         encoding="utf-8",
     )
 
+    from dwg_audit.report.superworks_artifacts import write_superworks_artifacts
+    sw_audit = write_superworks_artifacts(artifacts, findings_dir)
+    physical_coverage_summary = write_physical_coverage(
+        artifacts, findings_dir, sw_audit=sw_audit,
+        config=config, page_classifications=page_classifications, event_sink=event_sink,
+    )
     findings_payload = _build_findings_payload(
         artifacts,
         config=config,
@@ -1427,6 +1446,7 @@ def write_project_artifacts(
         table_structure_profiles=table_structure_profiles,
         table_structure_excluded_line_ids=table_structure_excluded_line_ids,
         entity_coverage_summary=entity_coverage_summary,
+        physical_coverage_summary=physical_coverage_summary,
         extraction_gate=extraction_gate_payload,
         project_profile_summary=project_profile_summary,
         semantic_attachment_summary=semantic_attachment_summary,
@@ -1448,8 +1468,6 @@ def write_project_artifacts(
             )
     (findings_dir / "findings.json").write_text(json.dumps(findings_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     (findings_dir / "findings.md").write_text(_build_findings_markdown(findings_payload), encoding="utf-8")
-    from dwg_audit.report.superworks_artifacts import write_superworks_artifacts
-    write_superworks_artifacts(artifacts, findings_dir)
     return project_dir
 
 
@@ -2942,6 +2960,7 @@ def _build_findings_payload(
     table_structure_profiles: list[dict[str, Any]] | None = None,
     table_structure_excluded_line_ids: set[str] | None = None,
     entity_coverage_summary: dict[str, Any] | None = None,
+    physical_coverage_summary: dict[str, Any] | None = None,
     extraction_gate: dict[str, Any] | None = None,
     project_profile_summary: dict[str, Any] | None = None,
     semantic_attachment_summary: dict[str, Any] | None = None,
@@ -3087,6 +3106,8 @@ def _build_findings_payload(
         ]
     if bool((config or {}).get("runtime", {}).get("persist_page_findings_files", False)):
         persisted_findings_artifacts.insert(2, "page_findings/")
+    if physical_coverage_summary is not None:
+        persisted_findings_artifacts.append(DETAILS_NAME)
     report_artifacts = {
         "md": "audit_report.md",
         "html": "audit_report.html",
@@ -3159,6 +3180,7 @@ def _build_findings_payload(
         },
         "pair_evidence_summary": _build_pair_findings_summary(artifacts.pairs),
         "entity_coverage_summary": entity_coverage_summary or {},
+        "physical_coverage_summary": physical_coverage_summary,
         "page_findings_count": len(page_findings),
         "page_findings": page_findings,
         "page_capability_matrix": _build_page_capability_matrix(page_findings),

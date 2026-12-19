@@ -4,6 +4,7 @@ import json
 import os
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pandas as pd
 import pytest
@@ -533,6 +534,64 @@ def test_render_project_preview_uses_sqlite_evidence_without_artifacts(tmp_path:
     assert preview.get("source") == "sqlite_evidence"
     assert isinstance(preview.get("focus_bbox"), list)
     assert len(preview["focus_bbox"]) == 4
+
+
+@pytest.mark.parametrize("with_focus_boxes", [False, True])
+def test_connector_conflict_preview_locates_each_sheet_wire_from_retained_evidence(
+    tmp_path: Path, with_focus_boxes: bool,
+) -> None:
+    state_db = tmp_path / "desktop_state.db"
+    store = DesktopStateStore(state_db)
+    run_id = "session-connector:demo-project"
+    wires = {
+        "S1": ([10, 45], [35, 45], [35, 25], [30, 25]),
+        "S2": ([105, 70], [130, 70], [130, 30], [115, 30], [115, 35]),
+    }
+    refs = []
+    witnesses = {}
+    for sheet_id, destination in (("S1", "CX2-9"), ("S2", "CX2-7")):
+        pair_id = f"P-{sheet_id}"
+        points = wires[sheet_id]
+        refs.append({"pair_id": pair_id, "sheet_id": sheet_id, "line_start": points[0], "line_end": points[-1],
+                     "left_value": "CX1-20", "right_value": destination})
+        witnesses[pair_id] = {"wire_path": {"segments": [
+            {"start": start, "end": end} for start, end in zip(points, points[1:])
+        ]}}
+    _record_demo_run(store, run_id=run_id, session_id="session-connector", artifact_dir="", issue=_issue_payload(
+        rule_id="R-CROSS-PAGE-CONFLICT", evidence_refs=refs, evidence={"connector_witnesses": witnesses},
+    ))
+    store.replace_preview_geometries(run_id, [
+        {"schema_version": 1, "sheet_id": sheet_id, "pages": [{"sheet_id": sheet_id,
+            "extent_bbox": [0, 0, 220, 120]}], "lines": [], "texts": [], "line_groups": [], "blocks": []}
+        for sheet_id in (*wires, "S3")
+    ])
+    for ref in refs:
+        sheet_id = ref["sheet_id"]
+        points = wires[sheet_id]
+        xs, ys = zip(*points)
+        boxes = [[min(xs) - 4, min(ys) - 4, max(xs) + 4, max(ys) + 4]] if with_focus_boxes else None
+        preview = render_project_preview(project_id="demo-project", sheet_id=sheet_id, issue_id="I1",
+                                         state_db_path=state_db, output_dir=tmp_path / "previews", focus_bboxes=boxes)
+        assert preview["source"] == "sqlite_geometry"
+        assert preview["cropped_to_issue"]
+        svg = ElementTree.fromstring(preview["preview_svg"])
+        namespace = {"svg": "http://www.w3.org/2000/svg"}
+        overlay = svg.find("svg:g[@id='issue-connector-wire']", namespace)
+        assert overlay is not None
+        transform = preview_module._make_view_transform(preview["focus_bbox"])
+
+        def coords(point):
+            return round(transform["tx"](point[0]), 2), round(transform["ty"](point[1]), 2)
+
+        highlighted = [tuple(float(line.attrib[key]) for key in ("x1", "y1", "x2", "y2"))
+                       for line in overlay.findall("svg:line", namespace)]
+        assert highlighted == [(*coords(start), *coords(end)) for start, end in zip(points, points[1:])]
+        assert ref["right_value"] in "".join(overlay.itertext())
+
+    unrelated = render_project_preview(project_id="demo-project", sheet_id="S3", issue_id="I1",
+                                       state_db_path=state_db, output_dir=tmp_path / "previews")
+    assert not unrelated["cropped_to_issue"]
+    assert 'id="issue-connector-wire"' not in unrelated["preview_svg"]
 
 
 def test_render_project_preview_uses_summary_when_sqlite_issue_has_no_coordinates(tmp_path: Path) -> None:

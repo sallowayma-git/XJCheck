@@ -204,12 +204,22 @@ def render_project_preview(
     artifact_dir = Path(artifact_raw) if artifact_raw else None
 
     # Prefer SQLite-retained issue records after conversion workspaces are compacted.
-    sqlite_issue = store.load_issue_summary(resolved_run_id, issue_id) if issue_id else None
+    coverage = None
+    preview_token = issue_id or "sheet"
+    if issue_id and issue_id.startswith("coverage:"):
+        coverage = store.coverage_request(project_id, resolved_run_id, "coverage-preview",
+                                          item_id=issue_id.removeprefix("coverage:"))
+        if sheet_id and sheet_id != coverage["sheet_id"]:
+            raise ValueError("覆盖对象与指定图纸不匹配")
+        sheet_id = coverage["sheet_id"]
+        line_group_id = focus_bboxes = None
+        preview_token = "coverage_" + hashlib.sha256(issue_id.encode()).hexdigest()[:24]
+    sqlite_issue = store.load_issue_summary(resolved_run_id, issue_id) if issue_id and not coverage else None
     issue_row: pd.Series | None = None
     if sqlite_issue is not None:
         issue_row = _issue_row_from_sqlite([sqlite_issue], issue_id or "")
 
-    if issue_id:
+    if issue_id and not coverage:
         if issue_row is None and artifact_dir and artifact_dir.exists():
             issue_frames = load_report_frames(artifact_dir, names=("issues",))
             issues = issue_frames.get("issues", pd.DataFrame())
@@ -224,6 +234,7 @@ def render_project_preview(
     if not sheet_id:
         raise ValueError("sheet_id is required when issue_id is not provided.")
 
+    issue_row = _connector_conflict_location(issue_row, sheet_id)
     retained_geometry = store.load_preview_geometry(resolved_run_id, sheet_id)
     if retained_geometry is not None:
         frames = _frames_from_preview_geometry(retained_geometry)
@@ -276,7 +287,7 @@ def render_project_preview(
     issue_sheet_id = str(issue_row.get("sheet_id") or "") if issue_row is not None else ""
     focus_issue_row = issue_row if not issue_sheet_id or issue_sheet_id == sheet_id else None
     focus_boxes = _normalize_focus_boxes(focus_bboxes)
-    highlight = _resolve_highlight(
+    highlight = coverage or _resolve_highlight(
         issue_row,
         line_groups,
         line_group_id=line_group_id,
@@ -295,8 +306,8 @@ def render_project_preview(
     preview_root = default_preview_cache_root() / project_id / _preview_run_cache_key(resolved_run_id)
     target_dir = (output_dir or preview_root).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    if page_extent is None:
-        target_path = target_dir / f"{sheet_id}_{issue_id or 'sheet'}_summary.svg"
+    if page_extent is None or (coverage and retained_geometry is None and source != "artifacts"):
+        target_path = target_dir / f"{sheet_id}_{preview_token}_summary.svg"
         svg_text = _build_unlocated_svg(
             page_row,
             issue_row=issue_row,
@@ -305,7 +316,7 @@ def render_project_preview(
         target_path.write_text(svg_text, encoding="utf-8")
         # Only a located problem can be missing its sheet geometry: an issue without any
         # coordinates legitimately renders as a text summary.
-        has_location = bool(focus_boxes) or _issue_has_geometry_evidence(issue_row) or _issue_has_located_summary(sqlite_issue)
+        has_location = bool(coverage or focus_boxes) or _issue_has_geometry_evidence(issue_row) or _issue_has_located_summary(sqlite_issue)
         geometry_missing = bool(has_location and retained_geometry is None and source != "artifacts")
         return {
             "project_id": project_id,
@@ -343,9 +354,11 @@ def render_project_preview(
     focus_extent = (
         _expand_focus_extent_for_pan(
             precise_focus_extent,
-            page_extent=page_extent,
+            # Coverage can be right against the page edge. Let overscan include
+            # white space there so client-side zoom keeps the target centered.
+            page_extent=None if coverage else page_extent,
             factor=_PREVIEW_OVERSCAN_FACTOR,
-            downward_share=_PREVIEW_DOWNWARD_SHARE,
+            downward_share=0.5 if coverage else _PREVIEW_DOWNWARD_SHARE,
         )
         if highlight is not None
         else precise_focus_extent
@@ -360,7 +373,7 @@ def render_project_preview(
         visible_lines = _synthetic_line_frame(highlight, sheet_id=sheet_id)
 
     crop_token = "issue" if highlight is not None else "sheet"
-    target_path = target_dir / f"{sheet_id}_{issue_id or 'sheet'}_{crop_token}.svg"
+    target_path = target_dir / f"{sheet_id}_{preview_token}_{crop_token}.svg"
     visible_primitives = _filter_primitives_in_extent(sheet_primitives, focus_extent)
 
     svg_text = _build_svg(
@@ -530,33 +543,48 @@ def _build_svg(
         svg_lines.append("</g>")
 
     focus_boxes_svg = list((highlight or {}).get("boxes") or [])
+    coverage = (highlight or {}).get("coverage")
+    if coverage:
+        svg_lines.append('<g id="coverage-overlay" fill="none" stroke-linecap="round">')
+        for wire in coverage["wires"]:
+            a, b = wire["coordinates"]
+            style = 'stroke="#825029" stroke-dasharray="6 4"' if wire.get("branch") else 'stroke="#007b86"'
+            svg_lines.append(
+                f'<line data-wire="{html.escape(wire["item_id"])}" x1="{sx(a[0])}" y1="{sy(a[1])}" '
+                f'x2="{sx(b[0])}" y2="{sy(b[1])}" {style} stroke-width="3" opacity="0.8"/>')
+        for port in coverage["ports"]:
+            radius = 9 if port["item_id"] == coverage["selected"] else 5
+            for x, y in port["coordinates"]:
+                svg_lines.append(f'<circle data-port="{html.escape(port["item_id"])}" cx="{sx(x)}" cy="{sy(y)}" '
+                                 f'r="{radius}" stroke="#bd341d" stroke-width="2"/>')
+        svg_lines.append("</g>")
     if focus_boxes_svg:
         svg_lines.extend(_focus_box_markup(focus_boxes_svg, sx, sy, issue_row))
-    elif highlight is not None:
+    if highlight is not None and _has_segment(highlight):
         start = highlight["start"]
         end = highlight["end"]
-        min_hx = min(start[0], end[0])
-        max_hx = max(start[0], end[0])
-        min_hy = min(start[1], end[1])
-        max_hy = max(start[1], end[1])
+        segments = highlight.get("segments") or [(start, end)]
+        xs, ys = zip(*(point for segment in segments for point in segment))
         # Padding in world units, then projected to screen.
         world_pad = max(_extent_span(extent) * 0.04, 2.0)
-        rect_x = sx(min_hx - world_pad)
-        rect_y = sy(max_hy + world_pad)
-        rect_w = round(abs(sx(max_hx + world_pad) - sx(min_hx - world_pad)), 2)
-        rect_h = round(abs(sy(min_hy - world_pad) - sy(max_hy + world_pad)), 2)
+        rect_x = sx(min(xs) - world_pad)
+        rect_y = sy(max(ys) + world_pad)
+        rect_w = round(abs(sx(max(xs) + world_pad) - rect_x), 2)
+        rect_h = round(abs(sy(min(ys) - world_pad) - rect_y), 2)
+        highlight_id = "issue-connector-wire" if "segments" in highlight else "issue-highlight"
+        svg_lines.append(f'<g id="{highlight_id}">')
+        if not focus_boxes_svg:
+            svg_lines.append(
+                f'<rect x="{rect_x}" y="{rect_y}" width="{rect_w}" height="{rect_h}" '
+                f'fill="rgba(176, 45, 32, 0.08)" stroke="#b02d20" stroke-width="{round(highlight_stroke, 2)}" />'
+            )
 
         svg_lines.extend(
             [
-                "<g id=\"issue-highlight\">",
-                (
-                    f"<rect x=\"{rect_x}\" y=\"{rect_y}\" width=\"{rect_w}\" height=\"{rect_h}\" "
-                    f"fill=\"rgba(176, 45, 32, 0.08)\" stroke=\"#b02d20\" "
-                    f"stroke-width=\"{round(highlight_stroke, 2)}\" />"
-                ),
-                (
-                    f"<line x1=\"{sx(start[0])}\" y1=\"{sy(start[1])}\" x2=\"{sx(end[0])}\" y2=\"{sy(end[1])}\" "
+                *(
+                    f"<line x1=\"{sx(a[0])}\" y1=\"{sy(a[1])}\" x2=\"{sx(b[0])}\" y2=\"{sy(b[1])}\" "
                     f"stroke=\"#b02d20\" stroke-dasharray=\"5 4\" opacity=\"0.45\" stroke-width=\"1.5\" />"
+                    for a, b in segments
                 ),
                 f"<circle cx=\"{sx(start[0])}\" cy=\"{sy(start[1])}\" r=\"{round(endpoint_r, 2)}\" fill=\"none\" stroke=\"#b02d20\" />",
                 f"<circle cx=\"{sx(end[0])}\" cy=\"{sy(end[1])}\" r=\"{round(endpoint_r, 2)}\" fill=\"none\" stroke=\"#b02d20\" />",
@@ -604,7 +632,9 @@ def _build_svg(
     sheet_no = str(page_row.get("sheet_no") or "").strip()
     if sheet_no:
         subtitle_parts.append(f"图号 {sheet_no}")
-    if cropped:
+    if coverage:
+        subtitle_parts.append("覆盖核验 · 红圈为端口，青色为导线")
+    elif cropped:
         subtitle_parts.append("问题区域")
     else:
         subtitle_parts.append("整图预览")
@@ -828,7 +858,7 @@ def _resolve_focus_extent(
 
     start = highlight["start"]
     end = highlight["end"]
-    points: list[tuple[float, float]] = [start, end]
+    points: list[tuple[float, float]] = [point for segment in highlight.get("segments", [(start, end)]) for point in segment]
 
     evidence = _decode_jsonish(issue_row.get("evidence")) if issue_row is not None else None
     if isinstance(evidence, dict):
@@ -920,7 +950,7 @@ def _resolve_focus_extent(
 def _expand_focus_extent_for_pan(
     focus_extent: tuple[float, float, float, float],
     *,
-    page_extent: tuple[float, float, float, float],
+    page_extent: tuple[float, float, float, float] | None,
     factor: float,
     downward_share: float,
 ) -> tuple[float, float, float, float]:
@@ -928,14 +958,14 @@ def _expand_focus_extent_for_pan(
     factor = min(max(float(factor), 1.8), 3.0)
     downward_share = min(max(float(downward_share), 0.5), 0.8)
     focus_min_x, focus_min_y, focus_max_x, focus_max_y = focus_extent
-    page_min_x, page_min_y, page_max_x, page_max_y = page_extent
-
     focus_width = max(focus_max_x - focus_min_x, 1e-6)
     focus_height = max(focus_max_y - focus_min_y, 1e-6)
-    page_width = max(page_max_x - page_min_x, 1e-6)
-    page_height = max(page_max_y - page_min_y, 1e-6)
-    target_width = min(focus_width * factor, page_width)
-    target_height = min(focus_height * factor, page_height)
+    target_width = focus_width * factor
+    target_height = focus_height * factor
+    if page_extent:
+        page_min_x, page_min_y, page_max_x, page_max_y = page_extent
+        target_width = min(target_width, max(page_max_x - page_min_x, 1e-6))
+        target_height = min(target_height, max(page_max_y - page_min_y, 1e-6))
 
     extra_width = max(target_width - focus_width, 0.0)
     extra_height = max(target_height - focus_height, 0.0)
@@ -945,7 +975,7 @@ def _expand_focus_extent_for_pan(
         focus_max_x + (extra_width / 2.0),
         focus_max_y + (extra_height * (1.0 - downward_share)),
     )
-    return _fit_extent_within_page(crop, page_extent)
+    return _fit_extent_within_page(crop, page_extent) if page_extent else crop
 
 
 def _filter_lines_in_extent(lines: pd.DataFrame, extent: tuple[float, float, float, float]) -> pd.DataFrame:
@@ -1118,6 +1148,26 @@ def _issue_row_from_sqlite(issues: list[dict[str, Any]], issue_id: str) -> pd.Se
     return None
 
 
+def _connector_conflict_location(issue_row: pd.Series | None, sheet_id: str) -> pd.Series | None:
+    if issue_row is None:
+        return None
+    evidence = _decode_jsonish(issue_row.get("evidence")) or {}
+    witnesses = evidence.get("connector_witnesses") if isinstance(evidence, dict) else None
+    if not witnesses:
+        return issue_row
+    refs = _decode_jsonish(issue_row.get("evidence_refs")) or []
+    matching = [ref for ref in refs if ref.get("sheet_id") == sheet_id and ref.get("pair_id") in witnesses]
+    if len(matching) != 1:
+        return issue_row
+    [ref] = matching
+    wire = witnesses[ref["pair_id"]].get("wire_path") or {}
+    evidence = {**evidence, "line_start": ref.get("line_start"), "line_end": ref.get("line_end"),
+                "left_point": ref.get("point"), "right_point": ref.get("peer_point"),
+                "connector_preview_segments": wire.get("segments") or []}
+    return pd.Series({**issue_row.to_dict(), "sheet_id": sheet_id, "line_group_id": ref.get("line_group_id"),
+                      "left_value": ref.get("left_value"), "right_value": ref.get("right_value"), "evidence": evidence})
+
+
 def _resolve_page_row(
     *,
     pages: pd.DataFrame,
@@ -1171,12 +1221,9 @@ def _extent_from_highlight(highlight: dict[str, Any] | None) -> tuple[float, flo
         min_x, min_y, max_x, max_y = (float(v) for v in highlight["bbox"])
         pad = max(max(max_x - min_x, max_y - min_y) * 0.8, 20.0)
         return (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
-    start = highlight["start"]
-    end = highlight["end"]
-    min_x = min(start[0], end[0])
-    max_x = max(start[0], end[0])
-    min_y = min(start[1], end[1])
-    max_y = max(start[1], end[1])
+    segments = highlight.get("segments") or [(highlight["start"], highlight["end"])]
+    xs, ys = zip(*(point for segment in segments for point in segment))
+    min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
     pad = max(max(max_x - min_x, max_y - min_y) * 0.8, 20.0)
     return (min_x - pad, min_y - pad, max_x + pad, max_y + pad)
 
@@ -1200,18 +1247,17 @@ def _extent_from_issue_evidence(issue_row: pd.Series | None) -> tuple[float, flo
 
 
 def _synthetic_line_frame(highlight: dict[str, Any], *, sheet_id: str) -> pd.DataFrame:
-    start = highlight["start"]
-    end = highlight["end"]
+    segments = highlight.get("segments") or [(highlight["start"], highlight["end"])]
     return pd.DataFrame(
         [
             {
-                "line_id": "synthetic-issue-line",
+                "line_id": f"synthetic-issue-line-{index}",
                 "sheet_id": sheet_id,
                 "start_x": float(start[0]),
                 "start_y": float(start[1]),
                 "end_x": float(end[0]),
                 "end_y": float(end[1]),
-            }
+            } for index, (start, end) in enumerate(segments)
         ]
     )
 
@@ -1261,9 +1307,18 @@ def _resolve_highlight(
     selected_sheet_id: str | None = None,
     focus_bboxes: list[tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any] | None:
-    if focus_bboxes:
-        # Explicit location boxes replace the line-group lookup entirely.
-        return {"bbox": _union_bbox(focus_bboxes), "boxes": list(focus_bboxes)}
+    evidence = _decode_jsonish(issue_row.get("evidence")) if issue_row is not None else None
+    focus = {"bbox": _union_bbox(focus_bboxes), "boxes": list(focus_bboxes)} if focus_bboxes else {}
+    if isinstance(evidence, dict) and (not line_group_id or line_group_id == issue_row.get("line_group_id")):
+        path = evidence.get("connector_preview_segments") or []
+        if path and all(isinstance(segment, dict) and _is_point_pair(segment.get("start"))
+                        and _is_point_pair(segment.get("end")) for segment in path):
+            segments = [(tuple(float(x) for x in segment["start"]), tuple(float(x) for x in segment["end"]))
+                        for segment in path]
+            return {**focus, "start": segments[0][0], "end": segments[-1][1], "segments": segments}
+    if focus:
+        # Explicit location boxes replace the line-group lookup.
+        return focus
     if line_group_id and not line_groups.empty:
         matches = line_groups[line_groups["line_group_id"].astype(str) == line_group_id]
         if not matches.empty:
@@ -1277,7 +1332,6 @@ def _resolve_highlight(
     issue_sheet_id = str(issue_row.get("sheet_id") or "")
     if selected_sheet_id and issue_sheet_id and issue_sheet_id != selected_sheet_id:
         return None
-    evidence = _decode_jsonish(issue_row.get("evidence"))
     if isinstance(evidence, dict):
         line_start = evidence.get("line_start")
         line_end = evidence.get("line_end")
@@ -1455,6 +1509,7 @@ def _json_bbox(value: object) -> tuple[float, float, float, float] | None:
 
 def _humanize_rule_id(rule_id: str) -> str:
     mapping = {
+        "R-TERMINAL-IDENTITY": "端子身份待确认",
         "R-CROSS-PAGE-CONFLICT": "跨页端子冲突",
         "R-ONE-TO-MANY": "一对多连接",
         "R-MANY-TO-ONE": "多对一连接",

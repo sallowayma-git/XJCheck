@@ -7,8 +7,11 @@ import copy
 import json
 from types import SimpleNamespace
 
+import ezdxf
 import pandas as pd
 
+from dwg_audit.audit.cross_page_native_targets import native_target_ports
+from dwg_audit.audit.rules import build_issues
 from dwg_audit.audit.superworks_cross_page import (
     CANDIDATE_CONSUMED,
     CANDIDATE_FREE,
@@ -16,9 +19,10 @@ from dwg_audit.audit.superworks_cross_page import (
     RELATION_ROW,
     build_cross_page_links,
     page_number,
+    verified_short_bridges,
 )
-from dwg_audit.domain.models import SheetRecord, SwPort, SwStripRow
-from dwg_audit.extract.superworks_semantics import SuperworksData
+from dwg_audit.domain.models import Pair, SheetRecord, SwPort, SwStripRow
+from dwg_audit.extract.superworks_semantics import SuperworksData, extract_superworks_semantics
 from dwg_audit.report.superworks_artifacts import write_superworks_artifacts
 
 PAGES = [{"file_id": "F1", "sheet_no": "01"}, {"file_id": "F2", "sheet_no": "2"}, {"file_id": "F3", "sheet_no": "3"}]
@@ -139,6 +143,186 @@ def test_inputs_are_not_modified():
     before = copy.deepcopy((row, port, pair))
     build_cross_page_links([row], [port], [pair], PAGES)
     assert (row, port, pair) == before
+
+
+def _native_target(identity="1n705", **changes):
+    return {**_port(identity=identity), "native_target": True, "native_resolution": "verified_wire_peer",
+            "target_marker_handle": "AB", "target_point": [19.0, 5.0], "target_wire_handle": "CD", **changes}
+
+
+def _verified_row(record_id="R1", identity="7UD1", connections=None):
+    row = _row(record_id=record_id, identity=identity, connections=connections,
+               refs=[{"handle": "H9", "port_number": "1", "page_name": "2 x",
+                      "text_handle": "100" if record_id == "R1" else "101", "reciprocal_ok": True}])
+    for connection in row["connections"]:
+        connection["reciprocal_ok"] = True
+    return {**row, "verified_strip": True}
+
+
+def _verified_pair():
+    return {**_pair(), "strip_row_id": "R1", "verified_strip_pair": True}
+
+
+def test_native_reference_exposes_missing_pin_identity_and_multiple_physical_candidates():
+    cases = [
+        ([], [], PAGES, "target_absent"),
+        ([], [{"file_id": "F2", "insert_handle": "H9"}], PAGES, "target_port_absent"),
+        ([_native_target(None)], [], PAGES, "target_no_identity"),
+        ([_native_target(), _native_target(record_id="P8")], [], PAGES, "ambiguous_port"),
+        ([_native_target(), _native_target(file_id="F3")], [], [*PAGES[:2], {**PAGES[2], "sheet_no": "2"}], "ambiguous_page"),
+        ([_native_target()], [], PAGES[:1], "page_not_in_project"),
+    ]
+    for native_ports, inserts, pages, status in cases:
+        result = build_cross_page_links(
+            [_verified_row()], [], [_verified_pair()], pages, native_ports=native_ports, inserts=inserts,
+        )
+        assert [item["status"] for item in result["unresolved"]] == [status]
+        assert not result["links"] and not result["candidates"]
+
+
+def test_anonymous_native_marker_resolves_only_its_own_wire_without_crossing_the_insert():
+    document = ezdxf.new()
+    model = document.modelspace()
+    symbol = document.blocks.new("UNNAMED")
+    for number, x in (("1", 0), ("2", 10)):
+        point = symbol.add_lwpolyline([(x - .5, 0), (x + .5, 0)])
+        point.set_xdata("LD_SYMB1LIB_TERMPOINT", [(1000, number)])
+    ref = model.add_blockref("UNNAMED", (0, 0))
+    terminal = document.blocks.new("TERMINAL")
+    marker = terminal.add_lwpolyline([(-.5, 0), (.5, 0)])
+    marker.set_xdata("LD_SYMB1LIB_TERMPOINT", [(1000, "1")])
+    wires = []
+    for identity, x, pin_x in (("X1", -5, 0), ("X2", 15, 10)):
+        insert = model.add_blockref("TERMINAL", (x, 0))
+        insert.set_xdata("LD_SYMB2_SPECIAL", [(1000, "端子")])
+        label = model.add_text(identity, dxfattribs={"insert": (x, 1)})
+        insert.set_xdata("LD_SYMB2_LABEL", [(1005, label.dxf.handle)])
+        label.set_xdata("LD_SYMB2_LABEL", [(1005, insert.dxf.handle)])
+        wires.append(model.add_line((pin_x, 0), (x, 0)))
+    lines = [SimpleNamespace(file_id="F2", handle=wire.dxf.handle, source_block_name=None, source_entity_type="LINE")
+             for wire in wires]
+
+    def resolved():
+        data = extract_superworks_semantics(document, sheet_id="S2", file_id="F2")
+        return {port["port_number"]: port for port in native_target_ports(data, lines)
+                if port["insert_handle"] == ref.dxf.handle}
+
+    ports = resolved()
+    assert ports["1"]["endpoint_identity"] == "X1"
+    assert ports["2"]["endpoint_identity"] == "X2"
+    assert ports["1"]["wire_peer"]["insert_handle"] != ports["2"]["wire_peer"]["insert_handle"]
+
+    wires[0].dxf.start = (-2, 0)
+    ports = resolved()
+    assert ports["1"]["native_resolution"] == "no_target_wire_contact"
+    assert ports["1"]["endpoint_identity"] is None
+    assert ports["2"]["endpoint_identity"] == "X2"
+
+
+def test_unpaired_native_reference_uses_only_a_verified_strip_bridge_to_the_same_reference():
+    upper = _verified_row()
+    lower = _verified_row("R2", "7UD2", connections=[])
+    rows = [{"record_id": "R1", "file_id": "F1", "group": "header", "x": 20.0, "y": 10.0},
+            {"record_id": "R2", "file_id": "F1", "group": "header", "x": 20.0, "y": 5.0}]
+    lines = [{"file_id": "F1", "handle": "10", "x0": 23.5, "y0": 10.75, "x1": 23.5, "y1": 9.0},
+             {"file_id": "F1", "handle": "11", "x0": 23.5, "y0": 9.0, "x1": 23.5, "y1": 7.25}]
+    circles = [{"file_id": "F1", "handle": "12", "x": 23.5, "y": 11.5, "radius": 0.75},
+               {"file_id": "F1", "handle": "13", "x": 23.5, "y": 6.5, "radius": 0.75}]
+    result = build_cross_page_links(
+        [upper, lower], [], [_verified_pair()], PAGES, native_ports=[_native_target()],
+        verified_bridges=verified_short_bridges(rows, lines, circles),
+    )
+    paired, bridged = result["links"]
+    assert paired["relation"] == RELATION_CONN
+    assert bridged["equivalence"] == "verified_strip_short_bridge"
+    assert bridged["supporting_pair_ids"] == []
+    assert bridged["source_short_bridge"]["line_handles"] == ["10", "11"]
+    assert bridged["source_short_bridge"]["pair_ids"] == ["PAIR1"]
+    assert bridged["source_short_bridge"]["steps"][0]["to_strip_record_id"] == "R1"
+
+    for fragments, contacts in ((lines[:1], circles), (lines, circles[:1])):
+        broken = build_cross_page_links(
+            [upper, lower], [], [_verified_pair()], PAGES, native_ports=[_native_target()],
+            verified_bridges=verified_short_bridges(rows, fragments, contacts),
+        )
+        assert len(broken["links"]) == 1
+        assert broken["unresolved"][0]["status"] == "row_has_no_strip_pair"
+        assert broken["unresolved"][0]["target_identity"] == "1n705"
+
+
+def test_native_reference_follows_every_bridge_hop_to_the_actual_wire_peer():
+    rows = [
+        _verified_row(),
+        _verified_row("R2", "7UD2", connections=[]),
+        _verified_row("R3", "7UD3", connections=[
+            {"text_id": "T3", "value": "1n706", "side": "right", "branch": "_1"},
+            {"text_id": "T4", "value": "1n707", "side": "left", "branch": "_1"},
+        ]),
+    ]
+    pairs = [
+        _verified_pair(),
+        {**_pair(pair_id="P3", left="7UD3", right="1n706", right_text="T3"),
+         "strip_row_id": "R3", "verified_strip_pair": True},
+        {**_pair(pair_id="P4", left="7UD3", right="1n707", right_text="T4"),
+         "strip_row_id": "R3", "verified_strip_pair": True},
+    ]
+    native = _native_target("1n706", wire_peer={"identity": "7UD3", "category": "端子"})
+    known = _port(record_id="P1", handle="OTHER")
+    bridges = {
+        ("R1", "R2"): {"line_handles": ["A", "B"], "circle_handles": ["C", "D"]},
+        ("R2", "R3"): {"line_handles": ["E", "F"], "circle_handles": ["D", "G"]},
+    }
+    result = build_cross_page_links(
+        rows, [known], pairs, PAGES, native_ports=[native], verified_bridges=bridges,
+    )
+    closure = next(link for link in result["links"] if link["strip_record_id"] == "R1")
+    proof = closure["source_short_bridge"]
+    assert proof["strip_record_id"] == "R3"
+    assert proof["pair_ids"] == ["P3"]
+    assert [(step["from_strip_record_id"], step["to_strip_record_id"]) for step in proof["steps"]] == [
+        ("R1", "R2"), ("R2", "R3"),
+    ]
+    assert proof["line_handles"] == ["A", "B", "E", "F"]
+    assert not result["candidates"]
+
+    broken = build_cross_page_links(
+        rows, [known], pairs, PAGES, native_ports=[native], verified_bridges={("R1", "R2"): bridges["R1", "R2"]},
+    )
+    disagreement, = broken["candidates"]
+    assert disagreement["strip_record_id"] == "R1" and disagreement["determinate"] is True
+
+    rows[2]["connections"][1]["side"] = "right"
+    competing = build_cross_page_links(
+        rows, [known], pairs, PAGES, native_ports=[native], verified_bridges=bridges,
+    )
+    assert {item["strip_record_id"]: item["status"] for item in competing["unresolved"]} == {
+        "R1": "source_bridge_claim_conflict", "R2": "source_bridge_claim_conflict",
+        "R3": "source_reference_claim_conflict",
+    }
+
+
+def test_verified_native_reference_mismatch_is_an_actionable_audit_issue_on_both_pages(tmp_path):
+    known = _port(record_id="P1", handle="OTHER")
+    result = build_cross_page_links(
+        [_verified_row()], [known], [_verified_pair()], PAGES, native_ports=[_native_target("1n706")],
+    )
+    assert not result["links"] and result["candidates"][0]["determinate"] is True
+    from dwg_audit.report.superworks_artifacts import _write_cross_page_tables
+    _write_cross_page_tables(tmp_path, result)
+    candidates = pd.read_parquet(tmp_path / "sw_cross_page_candidates.parquet").to_dict("records")
+    source = Pair("PAIR1", None, "S1", "F1", None, "7UD1", "1n705", .99, "pass", "",
+                  left_coord_x=3.0, left_coord_y=3.0, right_coord_x=5.0, right_coord_y=5.0)
+    args = ([source], [], [_page("S1", "F1", "1"), _page("S2", "F2", "2")])
+    issues = build_issues(
+        *args, {"rules": {"enable": ["R-CROSS-PAGE-CONFLICT"]}}, cross_page_reference_candidates=candidates,
+    )
+    issue, = issues
+    assert issue.severity == "critical"
+    assert issue.sheet_ids == ["S1", "S2"]
+    assert issue.evidence["conflicting_values"] == ["1n705", "1n706"]
+    assert issue.evidence["cross_page_reference"]["target_marker_handle"] == "AB"
+    assert {location["file_id"] for location in issue.evidence["locations"]} == {"F1", "F2"}
+    assert build_issues(*args, {"rules": {"enable": []}}, cross_page_reference_candidates=candidates) == []
 
 
 def _page(sheet_id, file_id, number):

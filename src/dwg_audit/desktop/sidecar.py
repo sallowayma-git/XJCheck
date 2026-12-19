@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
+import sqlite3
 import sys
 import threading
 import uuid
@@ -24,6 +26,7 @@ from dwg_audit.desktop.state_store import DesktopStateStore
 from dwg_audit.desktop.state_store import IssueQueryFilters
 from dwg_audit.desktop.state_store import default_state_db_path
 from dwg_audit.report.artifacts import load_report_frames
+from dwg_audit.report.physical_coverage import DETAILS_NAME, read_physical_coverage
 from dwg_audit.services import run_analysis_workflow
 
 DESKTOP_ISSUE_STATUSES = {"open", "ignored", "resolved", "false_positive"}
@@ -109,6 +112,16 @@ def analyze_session(
         raise
 
     for summary in stored_runs:
+        # Only the committed queue has applied both audit vetoes and prior
+        # human decisions. Keep absent inventories distinct from an empty one.
+        try:
+            stored = state_store.load_project_summary(summary["project_id"], summary["run_id"])
+            if stored and "candidate_summary" in stored:
+                summary["candidate_summary"] = stored["candidate_summary"]
+        except (sqlite3.Error, ValueError, LookupError):
+            # Progress metadata cannot invalidate a successfully committed run.
+            logging.getLogger(__name__).warning("Could not read candidate counts for %s", summary["run_id"],
+                                                exc_info=True)
         writer.emit("project_stored", session_id=run_session_id, **summary)
 
     compact_info: dict[str, Any] | None = None
@@ -436,6 +449,23 @@ def _delete_project_record_unlocked(
     }
 
 
+def _coverage_rows(findings_dir: Path, frames):
+    rows = [row for row in read_physical_coverage(findings_dir) if row["kind"] in {"port", "wire"}]
+    candidates = [row for row in rows if row["coverage_status"] == "candidate" and "native_evidence" not in row]
+    if candidates:
+        # Earlier reports kept native pin and link witnesses only in separate tables.
+        from dwg_audit.audit.physical_coverage import annotate_candidate_evidence
+
+        def records(name):
+            path = findings_dir / f"{name}.parquet"
+            return pd.read_parquet(path).to_dict("records") if path.is_file() else []
+
+        annotate_candidate_evidence(candidates, (r for r in rows if r["kind"] == "wire"),
+                                    frames.get("primitive_segments", pd.DataFrame()).itertuples(),
+                                    records("sw_unregistered_symb2"), records("sw_device_internal_links"))
+    return rows
+
+
 def _store_project_run(
     store: DesktopStateStore,
     *,
@@ -485,6 +515,7 @@ def _store_project_run(
         "clean_conclusion_allowed": findings_payload.get("clean_conclusion_allowed", True),
         "incomplete_page_count": findings_payload.get("incomplete_page_count", 0),
         "failure_code_counts": findings_payload.get("failure_code_counts", {}),
+        "physical_coverage_summary": findings_payload.get("physical_coverage_summary"),
         "recognition_summary": _build_recognition_summary(
             findings_payload,
             project_dir / "audit",
@@ -514,6 +545,9 @@ def _store_project_run(
                 "geometries": build_preview_geometry_payloads(frames)}
     project_root = str(Path(manifest.get("input_root", input_root)).resolve())
     prepared.update(project_root=project_root, page_facts=(page_facts or {}).get(project_root, {}))
+    if (project_dir / "findings" / DETAILS_NAME).is_file():
+        prepared["coverage"] = _coverage_rows(project_dir / "findings", frames)
+        prepared["source_hashes"] = {f["file_id"]: f.get("sha256") for f in manifest.get("source_files", [])}
     if _prepared is None:
         store.commit_session_snapshot(session_id, [prepared])
     else:

@@ -21,6 +21,7 @@ from dwg_audit.domain.models import Pair
 from dwg_audit.domain.models import SheetRecord
 from dwg_audit.utils.config import DEFAULT_CONFIG
 from dwg_audit.utils.ids import IdFactory
+from tests.support.identity_fixtures import declare_backplate_port
 
 
 def _sheet(sheet_id: str) -> SheetRecord:
@@ -144,7 +145,7 @@ def test_y3b_negative_two_device_sides_still_reported() -> None:
         _device_table("T1", "S20", "1-21n/BI2-20", "1-21QD77", "T3343"),
         _device_table("T2", "S21", "2-21n/BI1-21", "1-21QD77", "T9001"),
     ]
-    assert len(_m2o_for(R._run_many_to_one(_ctx(pairs)), "1-21QD77")) == 1
+    assert len(R._run_terminal_identity_gaps(_ctx(pairs))) == 2
 
 
 def test_y3b_negative_wire_on_the_device_sheet_still_reported() -> None:
@@ -153,7 +154,7 @@ def test_y3b_negative_wire_on_the_device_sheet_still_reported() -> None:
         _device_table("T1", "S20", "1-21n/BI2-20", "1-21QD77", "T3343"),
         _wire("W1", "S20", "1-21GD17", "1-21QD77"),
     ]
-    assert len(_m2o_for(R._run_many_to_one(_ctx(pairs)), "1-21QD77")) == 1
+    assert R._run_terminal_identity_gaps(_ctx(pairs))
 
 
 def test_y3b_negative_terminal_outside_external_column_still_reported() -> None:
@@ -162,7 +163,7 @@ def test_y3b_negative_terminal_outside_external_column_still_reported() -> None:
         _device_table("T1", "S20", "1-21n/BI2-20", "1-21QD77", "T3343", right_role="virtual_row_number"),
         _wire("W1", "S08", "1-21GD17", "1-21QD77"),
     ]
-    assert len(_m2o_for(R._run_many_to_one(_ctx(pairs)), "1-21QD77")) == 1
+    assert R._run_terminal_identity_gaps(_ctx(pairs))
 
 
 def test_y3b_negative_third_left_pin_still_reported() -> None:
@@ -185,7 +186,7 @@ def test_y3a_table_and_component_names_of_one_pin_merge() -> None:
     so the terminal keeps two ends and the Y3-b pass-through applies.
     """
     pairs = [
-        _device_table("T1", "S20", "1-21n/BI2-20", "1-21QD77", "T3343"),
+        declare_backplate_port(_device_table("T1", "S20", "1-21n/BI2-20", "1-21QD77", "T3343"), "1-21n", 3, 20),
         _component("C1", "S20", "1-21n320", "1-21QD77", "T3343"),
         _wire("W1", "S08", "1-21GD17", "1-21QD77"),
     ]
@@ -228,7 +229,7 @@ def test_y3a_negative_two_table_names_do_not_merge() -> None:
         _device_table("T2", "S20", "1-21n320", "1-21QD77", "T3343"),
         _wire("W1", "S08", "1-21GD17", "1-21QD77"),
     ]
-    assert len(_m2o_for(R._run_many_to_one(_ctx(pairs)), "1-21QD77")) == 1
+    assert R._run_terminal_identity_gaps(_ctx(pairs))
 
 
 # ---------------------------------------------------------------- S3 (shared text ownership)

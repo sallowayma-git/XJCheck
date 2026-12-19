@@ -513,10 +513,11 @@ def test_load_result_cli_returns_project_payload(tmp_path: Path) -> None:
 
 def test_analyze_session_cli_emits_final_result_line(monkeypatch, tmp_path: Path) -> None:
     runner = CliRunner()
+    counts = {"total": 3, "automatic": 1, "pending": 2, "human": 0}
 
     def fake_analyze_session(**kwargs):
         kwargs["event_writer"].emit("run_started", session_id="session-a")
-        return [{"project_id": "demo-project", "project_name": "Demo Project"}]
+        return [{"project_id": "demo-project", "project_name": "Demo Project", "candidate_summary": counts}]
 
     monkeypatch.setattr("dwg_audit.cli.run_desktop_session", fake_analyze_session)
 
@@ -530,6 +531,7 @@ def test_analyze_session_cli_emits_final_result_line(monkeypatch, tmp_path: Path
     assert lines[0]["event"] == "run_started"
     assert lines[-1]["event"] == "run_result"
     assert lines[-1]["projects"][0]["project_id"] == "demo-project"
+    assert lines[-1]["projects"][0]["candidate_summary"] == counts
 
 
 def test_analyze_session_cli_can_defer_workspace_cleanup(monkeypatch, tmp_path: Path) -> None:

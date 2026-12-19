@@ -22,6 +22,7 @@ from typing import Any
 from dwg_audit.domain.issue_locations import attach_locations
 from dwg_audit.domain.models import Issue
 from dwg_audit.domain.issue_layers import USER_VISIBLE_RULE_IDS
+from dwg_audit.domain.superworks_conflict_wording import terminal_block_overlap_wording
 
 
 # Only rule families that have passed the user-facing evidence/actionability
@@ -42,6 +43,7 @@ def split_issue_layers(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
 
 # rule_id -> stable issue_type (reserved catalog on AuditRule.output_issue_type)
 RULE_ISSUE_TYPES: dict[str, str] = {
+    "R-TERMINAL-IDENTITY": "terminal_identity_gap",
     "R-PAIR-MISSING-SIDE": "pair_missing_side",
     "R-PAIR-LOW-CONFIDENCE": "pair_low_confidence",
     "R-DUPLICATE-SAME-LINE": "duplicate_same_line",
@@ -56,6 +58,7 @@ RULE_ISSUE_TYPES: dict[str, str] = {
 }
 
 RULE_HANDLING_DEFAULT: dict[str, str] = {
+    "R-TERMINAL-IDENTITY": "review",
     "R-CROSS-PAGE-CONFLICT": "error",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "error",
     "R-SEMANTIC-MAPPING-CONFLICT": "error",
@@ -70,6 +73,7 @@ RULE_HANDLING_DEFAULT: dict[str, str] = {
 }
 
 RULE_FAMILY_LABELS: dict[str, str] = {
+    "R-TERMINAL-IDENTITY": "端子身份待确认",
     "R-RECOGNITION-GAP": "识别待审核",
     "R-CROSS-PAGE-CONFLICT": "跨页端子冲突",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "表格与图内映射不一致",
@@ -122,6 +126,13 @@ def classify_and_group_issues(issues: list[Issue]) -> list[Issue]:
         _normalize_issue_type(issue)
         handling = _resolve_handling_class(issue)
         issue.evidence = dict(issue.evidence or {})
+        wording = terminal_block_overlap_wording(issue.rule_id, issue.evidence)
+        if wording:
+            issue.title = wording["title"]
+            issue.message = wording["explanation"]
+            issue.summary = wording["summary"]
+            issue.explanation = wording["explanation"]
+            issue.recommended_action = wording["recommended_action"]
         issue.evidence["handling_class"] = handling
         issue.evidence["handling_label"] = HANDLING_LABELS.get(handling, handling)
         issue.evidence["handling_chip_label"] = HANDLING_CHIP_LABELS.get(
@@ -263,6 +274,9 @@ def _review_group_key(issue: Issue, handling: str) -> str:
     evidence = issue.evidence or {}
 
     if rule_id in {"R-CROSS-PAGE-CONFLICT", "R-ONE-TO-MANY", "R-MISSING-RECIPROCAL"}:
+        if rule_id == "R-CROSS-PAGE-CONFLICT" and evidence.get("connector_device_owner"):
+            owner = "/".join(evidence["connector_device_owner"])
+            return f"{handling}|{rule_id}|{owner}|{evidence['connector_contact']}|{evidence['contact_side']}"
         anchor = left or right or "value"
         return f"{handling}|{rule_id}|value:{anchor}"
 

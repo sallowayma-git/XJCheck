@@ -70,6 +70,8 @@ def test_superworks_destination_is_clean_and_raw_text_is_kept():
         SuperworksData(part_instances=[part], connect_labels=labels),
         pages=[_page()], texts=[], lines=[], line_groups=[LineGroup("GW1", "S1", "F1", 0, 0, 20, 0, 20, 1)],
         pairs=[old], table_mappings=[])
-    assert {p.right_value for p in output} == {"ZD1", "ZD2"}
-    assert {p.evidence["external_endpoint_raw"] for p in output} == {"* ZD1", "ZD2 *"}
-    assert all("*" not in p.right_value and "&" not in p.right_value for p in output)
+    assert old in output  # Proposals cannot retire an unverified physical connection.
+    proposals = [p for p in output if p is not old]
+    assert {p.right_value for p in proposals} == {"ZD1", "ZD2"}
+    assert {p.evidence["external_endpoint_raw"] for p in proposals} == {"* ZD1", "ZD2 *"}
+    assert all("*" not in p.right_value and "&" not in p.right_value for p in proposals)

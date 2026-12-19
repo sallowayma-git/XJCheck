@@ -31,6 +31,7 @@ from dwg_audit.extract.terminal_port_bindings import extract_terminal_port_bindi
 from dwg_audit.extract.terminal_port_bindings import bind_labelled_terminal_ports
 from dwg_audit.extract.terminal_port_bindings import bind_vendor_device_pin_labels
 from dwg_audit.extract.text_geometry import cad_text_geometry
+from dwg_audit.extract.superworks_semantics import xvalues
 
 _FILENAME_PAGE_PATTERN = re.compile(r"^(?P<page>\d+)\s+(?P<title>.+?)(?:\.dwg)?$", re.IGNORECASE)
 _TITLE_BLOCK_PAGE_LABELS = ("页号", "page", "sheet", "图号")
@@ -72,6 +73,8 @@ def page_fact_fingerprint(project_root, config):
     import hashlib
     from importlib.metadata import version
     digest = hashlib.sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode())
+    # Frozen desktop distributions do not necessarily include the producer .py files.
+    digest.update(b"native-pin-and-frame-refs-v1")
     digest.update(version("ezdxf").encode())
     for path in sorted(p for p in Path(project_root).rglob("*") if p.suffix.casefold() in {".xml", ".prj"}):
         digest.update(str(path.relative_to(project_root)).encode())
@@ -471,6 +474,8 @@ def _append_line(
     end_x: float,
     end_y: float,
     source_block_name: str | None = None,
+    dxf_visible: bool | None = None,
+    native_wire_style: str | None = None,
 ) -> None:
     bbox = _line_bbox(start_x, start_y, end_x, end_y)
     sheet_lines.append(
@@ -492,6 +497,8 @@ def _append_line(
             bbox_max_x=bbox[2],
             bbox_max_y=bbox[3],
             source_block_name=source_block_name,
+            dxf_visible=dxf_visible,
+            native_wire_style=native_wire_style,
         )
     )
 
@@ -660,6 +667,8 @@ def _extract_graphic_entity(
     if dxftype == "LINE":
         start = entity.dxf.start
         end = entity.dxf.end
+        styles = xvalues(entity, "LD_LINE_STYLE", 1000) if source_block_name is None else []
+        wire_style = styles[0].strip() if len(styles) == 1 else ""
         _append_line(
             sheet_lines,
             line_ids,
@@ -672,6 +681,8 @@ def _extract_graphic_entity(
             float(end.x),
             float(end.y),
             source_block_name,
+            dxf_visible=entity_visibility,
+            native_wire_style=wire_style or None,
         )
         return
 

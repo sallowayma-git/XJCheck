@@ -56,6 +56,11 @@ def test_pipeline_persists_incomplete_extraction_machine_status(tmp_path: Path) 
     assert findings_payload["failure_code_counts"] == {"INVALID_SOURCE_HEADER": 1}
     assert findings_payload["page_findings"][0]["extraction_status"] == "INCOMPLETE_EXTRACTION"
     assert findings_payload["page_findings"][0]["failure_codes"] == ["INVALID_SOURCE_HEADER"]
+    started = next(payload for name, payload in event_sink.events if name == "project_started")
+    assert started["project_count"] == 1
+    converted = next(payload for name, payload in event_sink.events
+                     if name == "progress" and payload["stage"] == "convert")
+    assert converted["conversion_counts"] == {"failed_invalid_header": 1}
     incomplete_events = [payload for name, payload in event_sink.events if name == "incomplete_extraction"]
     assert incomplete_events == [
         {

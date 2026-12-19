@@ -18,21 +18,23 @@ class PairGraphSummary:
     unordered_pair_counts: dict[frozenset[str], int]
 
 
-def build_pair_graph(pairs: list[Pair]) -> PairGraphSummary:
+def build_pair_graph(pairs: list[Pair], *, endpoint_value=None) -> PairGraphSummary:
     left_to_rights: dict[str, set[str]] = defaultdict(set)
     right_to_lefts: dict[str, set[str]] = defaultdict(set)
     ordered_pair_counts: Counter[tuple[str, str]] = Counter()
     unordered_pair_counts: Counter[frozenset[str]] = Counter()
 
     for pair in pairs:
-        if not pair.left_value or not pair.right_value:
+        left = endpoint_value(pair, "left") if endpoint_value else pair.left_value
+        right = endpoint_value(pair, "right") if endpoint_value else pair.right_value
+        if not left or not right:
             continue
 
-        ordered_edge = (pair.left_value, pair.right_value)
+        ordered_edge = (left, right)
         unordered_edge = frozenset(ordered_edge)
 
-        left_to_rights[pair.left_value].add(pair.right_value)
-        right_to_lefts[pair.right_value].add(pair.left_value)
+        left_to_rights[left].add(right)
+        right_to_lefts[right].add(left)
         ordered_pair_counts[ordered_edge] += 1
         unordered_pair_counts[unordered_edge] += 1
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 from typing import Callable
+from typing import TYPE_CHECKING
 
 from dwg_audit.domain.models import Issue
 from dwg_audit.domain.models import LineGroup
@@ -12,6 +13,9 @@ from dwg_audit.domain.models import Pair
 from dwg_audit.domain.models import SheetRecord
 from dwg_audit.domain.models import TerminalCandidate
 from dwg_audit.utils.ids import IdFactory
+
+if TYPE_CHECKING:
+    from dwg_audit.audit.native_branch_nets import NativeBranchNetEvidence
 
 
 _SEVERITY_MAP = {
@@ -169,6 +173,7 @@ class RuleContext:
     group_map: dict[str, LineGroup]
     sheet_map: dict[str, SheetRecord]
     issue_factory: IssueFactory = field(repr=False)
+    native_branch_nets: NativeBranchNetEvidence | None = None
 
 
 RuleRunner = Callable[[RuleContext], list[Issue]]
@@ -257,6 +262,10 @@ def _issue_cluster_key(issue: Issue) -> tuple[Any, ...]:
             issue.primary_pair_id or issue.pair_id or issue.line_group_id or issue.issue_id,
         )
     if issue.rule_id in {"R-CROSS-PAGE-CONFLICT", "R-ONE-TO-MANY"}:
+        evidence = issue.evidence or {}
+        if issue.rule_id == "R-CROSS-PAGE-CONFLICT" and evidence.get("connector_device_owner"):
+            return (issue.rule_id, tuple(evidence["connector_device_owner"]),
+                    evidence["connector_contact"], evidence["contact_side"])
         return (issue.rule_id, issue.left_value or "")
     if issue.rule_id == "R-MANY-TO-ONE":
         return (issue.rule_id, issue.right_value or "")

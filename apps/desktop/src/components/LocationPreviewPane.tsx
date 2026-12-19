@@ -19,12 +19,13 @@ const PANE_REQUEST_DELAY_MS = 120
 const PANE_ERROR_TITLE = "无法生成该位置的图纸预览。"
 const PANE_MISSING_FALLBACK = "该图纸几何数据缺失，请重新校验项目"
 
-let paneRequestSequence = 0
+// Rust tracks the latest generation across the entire session, including
+// remounted panes. Keep the React effect's local invalidation token separate.
+const previewSessionGeneration = createRequestGeneration()
 
-function createPaneRequestId(): string {
-  paneRequestSequence += 1
+function createPaneRequestId(sequence: number): string {
   const randomId = globalThis.crypto?.randomUUID?.()
-  return randomId ? `pane-${randomId}` : `pane-${Date.now().toString(36)}-${paneRequestSequence.toString(36)}`
+  return randomId ? `pane-${randomId}` : `pane-${Date.now().toString(36)}-${sequence.toString(36)}`
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -114,7 +115,8 @@ export function LocationPreviewPane({
     }
     const state = generationRef.current
     const token = beginRequest(state)
-    const requestId = createPaneRequestId()
+    const sessionGeneration = beginRequest(previewSessionGeneration)
+    const requestId = createPaneRequestId(sessionGeneration)
     let sent = false
     let settled = false
     setStatus("loading")
@@ -127,7 +129,7 @@ export function LocationPreviewPane({
         projectId,
         issueId,
         requestId,
-        token,
+        sessionGeneration,
         sheetId,
         lineGroupId,
         clientSessionId,
@@ -169,7 +171,7 @@ export function LocationPreviewPane({
       window.clearTimeout(timer)
       invalidateRequests(state)
       if (sent && !settled) {
-        void desktopApi.cancelPreview(requestId, token, clientSessionId, clientSessionEpoch).catch(() => undefined)
+        void desktopApi.cancelPreview(requestId, sessionGeneration, clientSessionId, clientSessionEpoch).catch(() => undefined)
       }
     }
     // focus 的内容由 focusKey 唯一确定；manualRequest 的变化用于触发手动生成与重新预览。

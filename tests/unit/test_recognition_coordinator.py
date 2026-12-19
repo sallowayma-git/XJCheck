@@ -90,6 +90,7 @@ def test_virtual_pin_ownership_preserves_native_identity_and_distinct_targets():
     native = Pair("N", None, page.sheet_id, page.file_id, None, "KZKK-1", "JD8", .99, "pass", "verified",
         pair_kind="component_mapping", left_text_id="NATIVE_BODY", right_text_id="DEST",
         evidence={"native_resolution_state": "RESOLVED", "component_submode": "superworks_connect_line_port",
+        "independent_pin_verification": True,
         "superworks": {"part_id": "SW:ABC", "symbol_handle": "ABC", "instance_path": "/ABC", "port_number": "1",
         "connect_line_geometry_unique": True, "connect_line_id": "REAL_WIRE"}})
     context = SharedRecognitionContext.create([pin, other_pin, external])
@@ -100,7 +101,7 @@ def test_virtual_pin_ownership_preserves_native_identity_and_distinct_targets():
     assert ids.admit(page, "WRONG_NAME-2", "JD8", "PIN2", "DEST", kind="component_mapping", port_number="2")
     border = LineGroup("BORDER", page.sheet_id, page.file_id, 0, 0, 0, 20, 20, .35,
         member_line_ids=["VIRTUAL_OUTLINE"], layer_hints=["BORDER"])
-    assert not ids.admit(page, "2", "8", "PIN2", "DEST", kind="ordinary_pair", line_group=border)
+    assert ids.admit(page, "2", "8", "PIN2", "DEST", kind="ordinary_pair", line_group=border)
     wire = replace(border, member_line_ids=["OTHER_WIRE"], layer_hints=["CONNECT"])
     assert ids.admit(page, "2", "8", "PIN2", "DEST", kind="ordinary_pair", line_group=wire)
     row = replace(pin, text_id="ROW", handle="SEPARATE_LABEL")

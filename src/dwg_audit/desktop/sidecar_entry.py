@@ -6,7 +6,10 @@ import sys
 from pathlib import Path
 
 
+_COVERAGE_COMMANDS = {"load-result-coverage", "load-coverage-detail",
+                      "set-coverage-decision", "export-coverage-learning"}
 _LIGHTWEIGHT_COMMANDS = {
+    *_COVERAGE_COMMANDS,
     "cleanup-stale-workspaces",
     "cleanup-workspaces",
     "compact-session-workspace",
@@ -71,7 +74,35 @@ def _run_lightweight_command(argv: list[str]) -> bool:
     command = argv[0]
     parser = argparse.ArgumentParser(prog=f"dwg-audit-sidecar {command}")
     parser.add_argument("--state-db", type=Path)
-    if command == "list-recent-projects":
+    if command in _COVERAGE_COMMANDS:
+        from dwg_audit.desktop.coverage_review import ACTIONS, CANDIDATE_FILTERS, CONTACTS
+        from dwg_audit.desktop.machine_prelabels import FILTERS
+
+        parser.add_argument("--machine-prelabels", type=Path)
+        parser.add_argument("--project-id", required=True)
+        parser.add_argument("--run-id", required=True)
+        if command == "load-result-coverage":
+            parser.add_argument("--kind", choices=("port", "wire", "all"))
+            parser.add_argument("--sheet-id")
+            parser.add_argument("--status-filter")
+            parser.add_argument("--decision-filter", choices=(
+                "pending", "reviewed", "all", "contact_role", "ranker_difference", "ranker_multi_lead",
+                "ranker_no_reference", "ranker_tied",
+                "ranker_local_pin", "ranker_symbol_display", "ranker_view_changed",
+                *CANDIDATE_FILTERS, *ACTIONS, *FILTERS))
+            parser.add_argument("--search")
+            parser.add_argument("--limit", type=_bounded_page_size, default=100)
+            parser.add_argument("--offset", type=_non_negative_int, default=0)
+        elif command == "load-coverage-detail":
+            parser.add_argument("--item-id", required=True)
+            parser.add_argument("--alternative-search")
+        elif command == "set-coverage-decision":
+            parser.add_argument("--item-id", required=True)
+            parser.add_argument("--action", choices=(*ACTIONS, "undo"), required=True)
+            parser.add_argument("--contact", choices=CONTACTS)
+            parser.add_argument("--alternative-id")
+            parser.add_argument("--note")
+    elif command == "list-recent-projects":
         parser.add_argument("--limit", type=_bounded_recent_limit, default=20)
         parser.add_argument("--workspace-root", type=Path)
         parser.add_argument("--older-than-seconds", type=_non_negative_seconds, default=3600.0)
@@ -124,7 +155,14 @@ def _run_lightweight_command(argv: list[str]) -> bool:
 
     db_path = (options.state_db or default_state_db_path()).expanduser().resolve()
     store = DesktopStateStore(db_path)
-    if command == "list-recent-projects":
+    if command in _COVERAGE_COMMANDS:
+        arguments = vars(options).copy()
+        arguments.pop("state_db")
+        try:
+            payload = store.coverage_request(command=command, **arguments)
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+    elif command == "list-recent-projects":
         if options.workspace_root is not None:
             from dwg_audit.desktop.lifecycle import cleanup_stale_workspaces
 
@@ -265,10 +303,26 @@ def _run_oda_worker_command(argv: list[str]) -> int | None:
     return int(run_oda_worker(argv[1:]))
 
 
+def _terminal_model_info() -> dict:
+    """Load both embedded networks and exercise the production scorer."""
+    from dwg_audit import _lead_weights, _terminal_weights, terminal_lead_ranker
+    from dwg_audit.terminal_label_ranker import bundled_model, score
+
+    def probe(model, checksum):
+        return dict(version=model["version"], sha256=checksum,
+                    probe=score(model, [0.5] * len(model["features"])))
+
+    return dict(**probe(bundled_model(), _terminal_weights.SHA256),
+                lead=probe(terminal_lead_ranker.bundled_model(), _lead_weights.SHA256))
+
+
 def main() -> None:
     # Rust expects JSON bytes to be UTF-8 regardless of the Windows code page.
     _configure_text_stream_utf8(sys.stdout)
     _configure_text_stream_utf8(sys.stderr)
+    if sys.argv[1:] == ["terminal-model-info"]:
+        print(json.dumps(_terminal_model_info(), allow_nan=False))
+        return
     worker_exit = _run_oda_worker_command(sys.argv[1:])
     if worker_exit is not None:
         raise SystemExit(worker_exit)

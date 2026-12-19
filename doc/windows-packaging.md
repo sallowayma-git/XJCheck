@@ -95,7 +95,14 @@ This script:
 1. stages ODA into `src-tauri/resources/oda`
 2. builds `src-tauri/resources/sidecar/dwg-audit-sidecar.exe`
 3. builds the frontend
-4. runs `tauri build` (NSIS)
+4. runs `npm run tauri:build` to check the embedded model and create the NSIS installer
+
+The release command runs `terminal-model-info` on the staged executable and checks
+its inference result and model digest against `src/dwg_audit/_terminal_weights.py`.
+Only the release overlay `src-tauri/tauri.release.conf.json` enables bundling.
+It maps the engine, ODA converter and required runtime files. Local staging
+markers, project annotations, training data and development documentation stay
+outside the installer. A development build needs no staged binaries.
 
 ## Step-by-step local release
 
@@ -358,7 +365,7 @@ Not tracked (gitignored):
 ## Related files
 
 - `apps/desktop/README.md` — desktop app overview
-- `apps/desktop/src-tauri/tauri.conf.json` — resource mapping
+- `apps/desktop/src-tauri/tauri.release.conf.json` — installer resource mapping
 - `apps/desktop/src-tauri/src/sidecar_runtime.rs` — runtime env injection
 - `src/dwg_audit/readers/oda_reader.py` — ODA discovery order
 - `tests/unit/test_desktop_packaging.py` — packaging contract tests

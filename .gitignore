@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.planning/
 
 artifacts/
 artifacts_*/
@@ -25,6 +26,7 @@ venv/
 apps/desktop/node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
 apps/desktop/.vite/
 
 # Local release deliverables (built installers / exe copies)

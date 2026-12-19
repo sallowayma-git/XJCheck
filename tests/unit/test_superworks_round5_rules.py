@@ -92,6 +92,7 @@ def _connect_pair(pair_id: str, sheet: str, logical: str, external: str, *, body
     """SuperWORKS connect-line port (component-diagram view of the same port)."""
     port = logical.rsplit("-", 1)[-1]
     evidence = {
+        "independent_pin_verification": True,
         "source": "component_mapping",
         "structured_source": "component_mapping",
         "component_submode": "superworks_connect_line_port",

@@ -84,3 +84,15 @@ def test_stored_locations_are_normalized_with_a_bbox() -> None:
     assert locations[0]["location_id"] == "I9#1"
     assert locations[0]["sheet_id"] == "S2" and locations[0]["renderable"] is True
     assert locations[0]["bbox"] is not None
+
+
+def test_stored_switch_review_locations_use_wire_role_only_for_switch_members() -> None:
+    evidence = {"switch_contact_paths": {"P1": {"end_contact": {"role": "fixed_contact"}}},
+                "locations": [{"pair_id": "P1", "role": "conflict_party", "sheet_id": "S1", "point": [5, 5]},
+                              {"pair_id": "P2", "role": "conflict_party", "sheet_id": "S1", "point": [7, 7]}]}
+    switch_review = derive_locations_from_refs(_issue("R-TERMINAL-IDENTITY", evidence=evidence))
+    assert [location["role"] for location in switch_review] == ["wire", "conflict_party"]
+    assert all(location["renderable"] for location in switch_review)
+
+    conflict = derive_locations_from_refs(_issue("R-CROSS-PAGE-CONFLICT", evidence=evidence))
+    assert [location["role"] for location in conflict] == ["conflict_party", "conflict_party"]

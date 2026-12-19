@@ -14,7 +14,7 @@ from typing import Any
 from ezdxf.enums import TextEntityAlignment
 from ezdxf.math import Matrix44, Vec3
 
-from dwg_audit.domain.models import (SwSymbolInstance, SwPort, SwStripRow,
+from dwg_audit.domain.models import (INVISIBLE_TEXT_RAW_HEIGHT, SwSymbolInstance, SwPort, SwStripRow,
     SwPartInstance, SwConnectLabel, SwConnectDot, TextItem)
 from dwg_audit.extract.text_geometry import cad_text_geometry
 
@@ -25,6 +25,8 @@ NEAREST_BOUND_FACTOR = 1.25
 # A connect-label anchor that lies on a LD_ConnectLine endpoint (within this tolerance)
 # identifies that leader; see _connect_labels.
 CONNECT_ANCHOR_COINCIDENT_TOL = 0.5
+PART_MARKER_GEOMETRY_TOL = 1e-3
+PART_MARKER_CONNECT_METHOD = "part_termpoint_connect_leader"
 PIN_INDEPENDENT_METHODS = ("instance_term_text", "definition_text_reference", "definition_text_nearest")
 PIN_NON_INDEPENDENT_METHODS = ("strip_reverse_corroboration",)
 
@@ -131,13 +133,23 @@ class SuperworksData:
     # G1P: INSERTs with LD_SYMB2_LABEL and without LD_SYMB2_SPECIAL (unregistered SYMB2 blocks). They
     # never enter ports or symbols; only device-internal links read their TERMPOINT ends.
     unregistered_symb2: list[dict[str, Any]] = field(default_factory=list)
+    cross_page_native_inserts: list[dict[str, Any]] = field(default_factory=list)
+    # Raw, instance-scoped references. A missing or zero LABEL does not erase a TERMPOINT.
+    native_symbol_refs: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    device_frames: list[dict[str, Any]] = field(default_factory=list)
+    nonplanar_lines: set[tuple[str, str]] = field(default_factory=set)
+    continuous_lines: set[tuple[str, str]] = field(default_factory=set)
     # Model-space wire end points of the sheet: (file_id, wire handle) -> {wire_side: (x, y)}.
     wire_endpoints: dict[tuple[str, str], dict[int, tuple[float, float]]] = field(default_factory=dict)
 
     def extend(self, other):
         for name in ("symbols", "ports", "strip_rows", "part_instances", "connect_labels", "connect_dots",
-                     "coverage_observations", "conflict_observations", "resolution_observations", "unregistered_symb2"):
+                     "coverage_observations", "conflict_observations", "resolution_observations", "unregistered_symb2",
+                     "cross_page_native_inserts", "device_frames"):
             getattr(self, name).extend(getattr(other, name))
+        self.native_symbol_refs.update(other.native_symbol_refs)
+        self.nonplanar_lines.update(other.nonplanar_lines)
+        self.continuous_lines.update(other.continuous_lines)
         self.wire_endpoints.update(other.wire_endpoints)
         self.extraction_seconds += other.extraction_seconds
 
@@ -217,7 +229,10 @@ def _definition_ports(doc, insert, parent: Matrix44, path: str, seen=()):
             continue
         for index in indices:
             distance, ref = nearest.pop(index)
-            rejected[index] = {"handle": ref.get("handle"), "distance": distance, "reason": "same_value_distinct_text"}
+            rejected[index] = {
+                "handle": ref.get("handle"), "distance": distance, "reason": "same_value_distinct_text",
+                "x": ref["x"], "y": ref["y"], "normalized": ref["normalized"],
+            }
     distances = {}
     for index, port in enumerate(ports):
         if port["pin"] is not None:
@@ -276,11 +291,18 @@ def _point_segment_distance(px, py, ax, ay, bx, by):
     return math.hypot(px - (ax + fraction * vx), py - (ay + fraction * vy))
 
 
-def _wire_index(doc):
+def _wire_index(doc, data, file_id):
     grid = defaultdict(list)
+    layers = {layer.dxf.name.casefold(): str(layer.dxf.linetype).upper() for layer in doc.layers}
     for e in doc.modelspace():
         if e.dxftype() == "LINE":
             points = [e.dxf.start, e.dxf.end]
+            layer = e.dxf.layer.casefold()
+            style = str(e.dxf.linetype).upper()
+            if style == "BYLAYER":
+                style = layers.get(layer)
+            if style == "CONTINUOUS" and layer in layers:
+                data.continuous_lines.add((file_id, e.dxf.handle))
         elif e.dxftype() == "LWPOLYLINE" and not e.closed and not xvalues(e, "LD_CONNECT_DOT", 1000):
             vertices = list(e.vertices_in_wcs())
             points = [vertices[0], vertices[-1]] if vertices else []
@@ -355,14 +377,144 @@ def _unregistered_symb2(doc, insert, world, label, file_id, sheet_id, instance) 
     }
 
 
+def _cross_page_native_insert(insert, world, grid, file_id, sheet_id, own_markers):
+    """Own native slots of a model-space INSERT, including unnamed physical pins."""
+    markers = []
+    for entity in own_markers:
+        numbers = xvalues(entity, "LD_SYMB1LIB_TERMPOINT", 1000)
+        points = list(entity.vertices_in_wcs())
+        if len(points) < 2:
+            continue
+        a, b = world.transform(points[0]), world.transform(points[-1])
+        length = math.hypot(b.x - a.x, b.y - a.y)
+        if length <= 1e-8:
+            continue
+        for number in dict.fromkeys(numbers):
+            markers.append({
+                "number": number, "marker_handle": entity.dxf.handle,
+                "start": (float(a.x), float(a.y)), "end": (float(b.x), float(b.y)),
+                "wire_contacts": [
+                    c for c in _contacts(grid, a, b, length * .6)
+                    if _point_segment_distance(c["x"], c["y"], a.x, a.y, b.x, b.y) <= length * .05
+                ],
+            })
+    return {
+        "file_id": file_id, "sheet_id": sheet_id, "insert_handle": insert.dxf.handle,
+        "markers": markers,
+        "label_handles": sorted(set(xvalues(insert, "LD_SYMB2_LABEL", 1005))),
+        "numbered_text_slots": {
+            app.removeprefix("LD_SYMB2_TERM_TEXT_"): sorted(set(xvalues(insert, app, 1005)))
+            for app in (insert.xdata.data if insert.xdata else ())
+            if app.startswith("LD_SYMB2_TERM_TEXT_")
+        },
+    }
+
+
+def _visible_source(doc, entity):
+    if entity is None or entity.dxf.get("invisible", 0):
+        return False
+    layer = doc.layers.get(entity.dxf.layer) if doc.layers.has_entry(entity.dxf.layer) else None
+    return layer is None or not (layer.is_off() or layer.is_frozen())
+
+
+def _visible_text(doc, owner, ref):
+    if (not ref.get("resolved") or not ref.get("normalized")
+            or ref.get("height", 0) < INVISIBLE_TEXT_RAW_HEIGHT):
+        return False
+    text = doc.entitydb.get(ref.get("handle"))
+    return (text is not None and text.dxf.owner == owner.dxf.owner and _visible_source(doc, text)
+            and abs(entity_insert_wcs(text).z) <= PART_MARKER_GEOMETRY_TOL)
+
+
+def _raw_handles(entity, app):
+    return [str(tag.value) for tag in entity.get_xdata(app) if tag.code == 1005] if entity.has_xdata(app) else []
+
+
+def _native_symbol_refs(doc, insert, label, pin_texts, world, markers):
+    """Preserve explicit zero references and only admit reciprocal text on this instance."""
+    refs = _raw_handles(insert, "LD_SYMB2_LABEL")
+    state = "absent" if not refs else "zero" if refs == ["0"] else "invalid"
+    result = {"block_name": insert.dxf.name, "label_reference": state, "pin_texts": {}, "point_markers": [],
+              "pin_references": {},
+              "visible": insert.mcount == 1 and _visible_source(doc, insert)}
+    for marker in markers:
+        # The hidden port circle consists of two semicircles. Its centre is the
+        # midpoint of the diameter, even under mirrored/anisotropic INSERTs.
+        if (len(marker) == 2 and marker.dxf.invisible and marker.closed
+                and tuple(point[0] for point in marker.get_points("b")) in ((1., 1.), (-1., -1.))
+                and len(xvalues(marker, "LD_SYMB1LIB_TERMPOINT", 1000)) == 1
+                and all(abs(world.transform(p).z) <= PART_MARKER_GEOMETRY_TOL for p in marker.vertices_in_wcs())):
+            result["point_markers"].append(marker.dxf.handle)
+    if refs == [label.get("handle")] and _visible_text(doc, insert, label):
+        owners = xvalues(doc.entitydb.get(label["handle"]), "LD_SYMB2_LABEL", 1005)
+        if owners.count(insert.dxf.handle) == 1:
+            result.update(label_reference="reciprocal", label=label, shared_label=len(owners) > 1)
+            if _raw_handles(doc.entitydb.get(label["handle"]), "LD_SYMB2_LABEL") == [insert.dxf.handle]:
+                result["exclusive_label_handle"] = label["handle"]
+    for number, pin in pin_texts.items():
+        app = f"LD_SYMB2_TERM_TEXT_{number}"
+        references = _raw_handles(insert, app)
+        result["pin_references"][number] = "zero" if references == ["0"] else "invalid"
+        if (number and pin.get("reciprocal_ok") and _visible_text(doc, insert, pin)
+                and references == [pin["handle"]]
+                and xvalues(doc.entitydb.get(pin["handle"]), app, 1005) == [insert.dxf.handle]):
+            result["pin_texts"][number] = pin
+            result["pin_references"][number] = "reciprocal"
+    return result
+
+
+def _group_handles(entity, suffix):
+    # Some producers include a space in the application name.
+    return [handle for app in (entity.xdata.data if entity is not None and entity.xdata else ())
+            if "".join(app.split()).upper() == "LD_GROUPPARTXRECT_" + suffix
+            for handle in xvalues(entity, app, 1005)]
+
+
+def _device_frames(doc, file_id, sheet_id):
+    for entity in doc.modelspace():
+        if entity.dxftype() != "LWPOLYLINE" or not entity.xdata:
+            continue
+        handles = _group_handles(entity, "TEXT")
+        if len(handles) != 1 or not _visible_source(doc, entity) or entity.has_arc:
+            continue
+        label = text_ref(doc, handles[0])
+        if (not _visible_text(doc, entity, label)
+                or _group_handles(doc.entitydb.get(handles[0]), "XRECT") != [entity.dxf.handle]):
+            continue
+        points = list(entity.vertices_in_wcs())
+        if not all(abs(p.z) <= PART_MARKER_GEOMETRY_TOL for p in points):
+            continue
+        vertices = [(float(p.x), float(p.y)) for p in points]
+        if len(vertices) == 5 and math.dist(vertices[0], vertices[-1]) <= 1e-8:
+            vertices.pop()
+        elif not entity.closed:
+            continue
+        if len(vertices) != 4 or len(set(vertices)) != 4:
+            continue
+        # Straight rectangular enclosure in WCS, including rotated rectangles.
+        if any(not math.isfinite(value) for point in vertices for value in point):
+            continue
+        sides = [(x1 - x0, y1 - y0) for (x0, y0), (x1, y1) in zip(vertices, vertices[1:] + vertices[:1])]
+        if any(math.hypot(*side) < 1e-8 for side in sides) or any(
+                abs(a[0] * b[0] + a[1] * b[1]) > 1e-7 * math.hypot(*a) * math.hypot(*b)
+                for a, b in zip(sides, sides[1:] + sides[:1])):
+            continue
+        yield {"file_id": file_id, "sheet_id": sheet_id, "handle": entity.dxf.handle,
+               "vertices": vertices, "label_handle": handles[0], "value": label["normalized"]}
+
+
 def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> SuperworksData:
     start = time.perf_counter()
     data = SuperworksData()
-    grid = _wire_index(doc)
+    data.device_frames.extend(_device_frames(doc, file_id, sheet_id))
+    grid = _wire_index(doc, data, file_id)
     for cell in grid.values():
         for handle, side, point in cell:
             data.wire_endpoints.setdefault((file_id, handle), {})[side] = (float(point.x), float(point.y))
+            if abs(point.z) > PART_MARKER_GEOMETRY_TOL:
+                data.nonplanar_lines.add((file_id, handle))
     page_index = {}
+    block_markers = {}
 
     def nearer_same_identity_text(label, position, distance) -> bool:
         """True when another text of this sheet carrying the label's identity lies nearer to the symbol."""
@@ -417,6 +569,17 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                           "label_distance": distance, "stale_suspect": "stale_label_reference" in reasons}
             if not category and first(insert, "LD_SYMB2_LABEL", 1005):
                 data.unregistered_symb2.append(_unregistered_symb2(doc, insert, world, label, file_id, sheet_id, instance))
+            if not path:
+                name = insert.dxf.name
+                if name not in block_markers:
+                    block_markers[name] = [
+                        entity for entity in doc.blocks.get(name, ())
+                        if entity.dxftype() == "LWPOLYLINE" and xvalues(entity, "LD_SYMB1LIB_TERMPOINT", 1000)
+                    ]
+                if not category and block_markers[name]:
+                    data.cross_page_native_inserts.append(
+                        _cross_page_native_insert(insert, world, grid, file_id, sheet_id, block_markers[name])
+                    )
             symbol_id = f"SW:{file_id}:{sheet_id}:{instance}"
             pin_texts = {}
             for app in raw(insert):
@@ -425,6 +588,9 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                     pin = text_ref(doc, first(insert, app, 1005), transform)
                     pin["reciprocal_ok"] = insert.dxf.handle in xvalues(doc.entitydb.get(pin["handle"]), app, 1005)
                     pin_texts[number] = pin
+            if not path and (category or block_markers.get(insert.dxf.name)):
+                data.native_symbol_refs[file_id, sheet_id, insert.dxf.handle] = _native_symbol_refs(
+                    doc, insert, label, pin_texts, world, block_markers[insert.dxf.name])
             if category:
                 data.symbols.append(SwSymbolInstance(record_id=symbol_id, sheet_id=sheet_id, file_id=file_id,
                     insert_handle=insert.dxf.handle, instance_path=instance, block_name=insert.dxf.name, category=category,
@@ -439,7 +605,7 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
                     pin = pin_texts.get(number, definition_pin or {})
                     if pin.get("resolved") and pin.get("reciprocal_ok") is True and not pin.get("resolution_method"):
                         pin["resolution_method"] = "instance_term_text"
-                    if category == "装置端子" and not pin.get("resolved"):
+                    if category == "装置端子" and not pin.get("resolved") and not pin.get("handle"):
                         # TERM_TEXT_n=0 is an unused display slot. A single, reciprocally
                         # referenced pin names this device-terminal instance, including its other contacts.
                         unique = {p.get("handle"):p for p in pin_texts.values() if p.get("resolved") and p.get("reciprocal_ok")}
@@ -531,7 +697,11 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
             cross_refs = []
             for ref in potentials:
                 for match in re.finditer(r"未定义([0-9A-Fa-f]+):(\d+)_(.+)", ref.get("value", "")):
-                    cross_refs.append({"handle": match[1], "port_number": match[2], "page_name": match[3]})
+                    cross_refs.append({"handle": match[1], "port_number": match[2], "page_name": match[3],
+                                       "text_handle": ref.get("handle"),
+                                       "reciprocal_ok": e.dxf.handle in xvalues(
+                                           doc.entitydb.get(ref.get("handle")), "LD_DZPTEXT_NOHANDLE", 1005),
+                                       })
             def attribute(app):
                 return first(e,app) or text_ref(doc,first(e,app,1005)).get("value", "")
             # The strip's own name (DZ_SERIALNUMBER_NAME, on every row) is the identity prefix. The header
@@ -557,13 +727,17 @@ def extract_superworks_semantics(doc, *, sheet_id: str, file_id: str) -> Superwo
             if points:
                 center = sum(points, Vec3()) / len(points)
                 data.connect_dots.append(SwConnectDot(record_id=f"SWD:{file_id}:{e.dxf.handle}",sheet_id=sheet_id,file_id=file_id,
-                    handle=e.dxf.handle,x=float(center.x),y=float(center.y),raw_xdata=raw(e)))
+                    handle=e.dxf.handle,x=float(center.x),y=float(center.y),raw_xdata=raw(e),
+                    validation={"visible_planar": _visible_source(doc, e) and all(
+                        abs(p.z) <= PART_MARKER_GEOMETRY_TOL for p in points)}))
 
     _connect_labels(doc, data, sheet_id, file_id)
     line_claims = Counter(label.line_handle for label in data.connect_labels if label.line_handle)
     for label in data.connect_labels:
         if label.line_handle and line_claims[label.line_handle] > 1:
             label.reason_codes.append("competing_connect_line_labels")
+            if label.validation.pop(PART_MARKER_CONNECT_METHOD, None):
+                label.endpoint_identity = None
     # A same-symbol/same-pin group can have several physical contacts.
     # Repeated terminal drawings are legal (p044/1XD2 appears in two circuits).
     # Ownership conflicts are decided at a particular wire endpoint by the consumer.
@@ -645,9 +819,88 @@ def _connect_labels(doc, data, sheet_id, file_id):
                 part,port=matches[0]
                 rec.part_id,rec.port_number,rec.endpoint_identity=part.record_id,port["port_number"],port["endpoint_identity"]
                 rec.reason_codes.extend(part.reason_codes+port["reason_codes"])
+                if not rec.endpoint_identity and not rec.reason_codes and len(matches) == 1:
+                    other_ports = [p for p in data.ports if any(
+                        contact["wire_handle"] == rec.line_handle for contact in p.wire_contacts)]
+                    if not other_ports:
+                        _bind_part_marker_connect_leader(doc, e, line, part, port, rec)
             else:
                 rec.reason_codes.append("unresolved_part_port" if not unique else "ambiguous_part_port")
         data.connect_labels.append(rec)
+
+
+def _bind_part_marker_connect_leader(doc, text_entity, line, part, port, label):
+    """Resolve a device address directly from the part's own numbered marker and leader."""
+    from dwg_audit.audit.terminal_identity import parse_device_port
+
+    raw_number = str(port["port_number"] or "")
+    body = part.label.get("normalized") or ""
+    identity = parse_device_port(body + raw_number)
+    marker_apps = port["raw_xdata"]
+    if (not identity or identity["device"] != body.casefold()
+            or not re.fullmatch(r"[A-Za-z]*[0-9]+", raw_number)
+            or port["pin"] or label.text.get("height", 0) < INVISIBLE_TEXT_RAW_HEIGHT
+            or part.label.get("height", 0) < INVISIBLE_TEXT_RAW_HEIGHT
+            or not label.text.get("normalized")
+            or part.instance_path != f"/{part.insert_handle}"
+            or not part.validation.get("reciprocal_ok")
+            or part.validation.get("stale_suspect")
+            or port["validation"].get("definition_path") != part.instance_path
+            or "LD_PARTLIB_DOTCONDIRECT" not in marker_apps
+            or [value for code, value in marker_apps.get("LD_SYMB1LIB_TERMPOINT", [])
+                if code == 1000 and value] != [raw_number]
+            or any(code == 1005 and value not in ("", "0")
+                   for code, value in marker_apps["LD_SYMB1LIB_TERMPOINT"])
+            or sum(parse_device_port(body + str(p["port_number"])) == identity for p in part.ports) != 1):
+        return
+
+    body_entity = doc.entitydb.get(part.label["handle"])
+    insert = doc.entitydb.get(part.insert_handle)
+    if (xvalues(insert, "LDPARTLAYT_PARTLABEL_HANDLE", 1005) != [part.label["handle"]]
+            or xvalues(body_entity, "LDPARTLAYT_PART_HANDLE", 1005) != [part.insert_handle]):
+        return
+    for entity in (text_entity, line, body_entity, insert):
+        if entity is None or entity.dxf.get("invisible", 0):
+            return
+        layer = doc.layers.get(entity.dxf.layer) if doc.layers.has_entry(entity.dxf.layer) else None
+        if layer is not None and (layer.is_off() or layer.is_frozen()):
+            return
+
+    ends = [(label.start_x, label.start_y), (label.end_x, label.end_y)]
+    anchor = (label.text["anchor_x"], label.text["anchor_y"])
+    anchored = [index for index, point in enumerate(ends) if math.dist(anchor, point) <= PART_MARKER_GEOMETRY_TOL]
+    if len(anchored) != 1:
+        return
+    contact_side = 1 - anchored[0]
+    contact, destination = ends[contact_side], ends[anchored[0]]
+    points = [(port["start_x"], port["start_y"]), (port["end_x"], port["end_y"])]
+    length = math.dist(*points)
+    if length <= PART_MARKER_GEOMETRY_TOL or not any(
+            item["wire_handle"] == label.line_handle and item["wire_side"] == contact_side
+            for item in port["wire_contacts"]):
+        return
+
+    # The leader starts on the marker segment and extends along its axis beyond it.
+    # This excludes a nearby arrow that merely passes within the port search radius.
+    if _point_segment_distance(*contact, *points[0], *points[1]) > PART_MARKER_GEOMETRY_TOL:
+        return
+    dx, dy = points[1][0] - points[0][0], points[1][1] - points[0][1]
+    tx, ty = destination[0] - points[0][0], destination[1] - points[0][1]
+    if (abs(dx * ty - dy * tx) / length > PART_MARKER_GEOMETRY_TOL
+            or -PART_MARKER_GEOMETRY_TOL <= (dx * tx + dy * ty) / length <= length + PART_MARKER_GEOMETRY_TOL):
+        return
+
+    label.endpoint_identity = identity["canonical"]
+    label.validation[PART_MARKER_CONNECT_METHOD] = {
+        "device_label": body,
+        "marker_handle": port["marker_handle"],
+        "port_id": port["record_id"],
+        "raw_port_number": raw_number,
+        "marker_endpoints": [list(point) for point in points],
+        "contact_side": contact_side,
+        "contact": list(contact),
+        "destination_anchor": list(anchor),
+    }
 
 
 def bind_text_ids(data: SuperworksData, texts: list[TextItem]):
@@ -747,6 +1000,8 @@ def corroborate_internal_pin_identities(data: SuperworksData):
         counts[bucket]+=1
     part_by_id={part.record_id:part for part in data.part_instances}
     for label in data.connect_labels:
+        if label.validation.get(PART_MARKER_CONNECT_METHOD):
+            continue
         part=part_by_id.get(label.part_id)
         if not part:
             continue

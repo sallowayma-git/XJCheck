@@ -14,7 +14,8 @@ import {
 
 import "./App.css"
 import logoUrl from "./assets/logo.png"
-import { AuditFlowDiagram, type AuditFlowDot, type AuditFlowCoverage } from "./components/AuditFlowDiagram"
+import { AuditFlowDiagram } from "./components/AuditFlowDiagram"
+import { advanceFlow, describeFlow, finishFlow, initialFlow, refreshQueue, type FlowDisplay, type ProcessFlow } from "./lib/processFlow"
 import { ToastStack, type ToastItem } from "./components/ToastStack"
 import { desktopApi } from "./lib/desktopApi"
 import {
@@ -27,6 +28,7 @@ import {
   type ProjectDeleteSettlement,
 } from "./lib/projectDeletion"
 import { IssueInspector, type InspectorTechnicalRow } from "./components/IssueInspector"
+import { CoverageReview } from "./components/CoverageReview"
 import {
   cleanText,
   getIssueLocations,
@@ -62,7 +64,7 @@ import {
   persistSettings,
   type DesktopSettings,
 } from "./lib/settings"
-import type { DiagnosticPage, IssueQuery, IssueSummary, ProjectResult, ProjectSummary, RecentProject, RecognitionSummary, RunStageCard, SidecarEvent } from "./types"
+import type { DiagnosticPage, IssueQuery, IssueSummary, ProjectResult, ProjectSummary, RecentProject, RecognitionSummary, SidecarEvent } from "./types"
 
 type Screen = "launch" | "process" | "result" | "settings"
 
@@ -137,32 +139,20 @@ function updateSummaryIssueStatus(
 }
 
 type ProcessState = {
-  sessionId: string | null
-  progressRatio: number
-  activeStage: string
-  totalSheets: number
-  currentProjectRoot: string | null
-  currentProjectName: string | null
-  currentProjectSheetCount: number
-  completedPages: number
-  failedPages: number
-  totalIssueCount: number
+  flow: ProcessFlow
   analysisIncomplete: boolean
   failureMessage: string | null
   warningCount: number
-  stageCards: RunStageCard[]
   logs: string[]
   liveIssues: IssueSummary[]
-  completedProjects: RecentProject[]
-  coverageByProject: Array<{ projectName: string; coverageRatio: number | null }>
-  flowDots: AuditFlowDot[]
-  /** 按需分流页数；真实运行无逐页分流信息时为 null。 */
-  routeCounts: { v1: number; v2: number } | null
+}
+
+function initialProcess(root = ""): ProcessState {
+  return { flow: initialFlow(root), analysisIncomplete: false, failureMessage: null, warningCount: 0, logs: [], liveIssues: [] }
 }
 
 /** 结果页工具栏“处理顺序”提示文字（原常驻说明，现收入 ⓘ 提示）。 */
 const RESULT_GUIDE_TEXT = "建议顺序：先处理「确定性错误」，再看「可能有错误」，最后批量确认「须人工校验」。原则：可以误报，但不能错过真实错误。同类问题归到同一处理组。"
-const MAX_FLOW_DOTS = 60
 /** 浏览器演示模式下模拟运行使用的示例项目路径（仅用于展示名称）。 */
 const DEMO_INPUT_ROOT = "F:\\workspace\\XJToolkit\\test\\110kV变压器保护柜"
 const MAX_PROCESS_LOG_LINES = 500
@@ -215,28 +205,7 @@ function App() {
   const [selectedDeleteIds, setSelectedDeleteIds] = useState<ReadonlySet<string>>(() => new Set())
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const deferredIssueSearch = useDeferredValue(issueSearch)
-  const [processState, setProcessState] = useState<ProcessState>({
-    sessionId: null,
-    progressRatio: 0,
-    activeStage: "scan",
-    totalSheets: 0,
-    currentProjectRoot: null,
-    currentProjectName: null,
-    currentProjectSheetCount: 0,
-    completedPages: 0,
-    failedPages: 0,
-    totalIssueCount: 0,
-    analysisIncomplete: false,
-    failureMessage: null,
-    warningCount: 0,
-    stageCards: defaultStageCards(),
-    logs: [],
-    liveIssues: [],
-    completedProjects: [],
-    coverageByProject: [],
-    flowDots: [],
-    routeCounts: desktopApi.isNative() ? null : { v1: 0, v2: 0 },
-  })
+  const [processState, setProcessState] = useState<ProcessState>(initialProcess)
   const processEventQueueRef = useRef<SidecarEvent[]>([])
   const processFlushTimerRef = useRef<number | null>(null)
   const logStreamRef = useRef<HTMLPreElement | null>(null)
@@ -246,6 +215,7 @@ function App() {
   const screenIntentGenerationRef = useRef(createRequestGeneration())
   const [uiScale, setUiScale] = useState<number>(loadUiScale)
   const [previewMode, setPreviewMode] = useState<PreviewMode>(loadPreviewMode)
+  const [coverageOpen, setCoverageOpen] = useState(false)
   const [settings, setSettings] = useState<DesktopSettings>(loadSettings)
   const [settingsSnapshot, setSettingsSnapshot] = useState<DesktopSettings | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -289,6 +259,7 @@ function App() {
   }
 
   function navigateToScreen(nextScreen: Screen): void {
+    setCoverageOpen(false)
     if (shouldInvalidateScreenIntent(screen, nextScreen)) {
       invalidateRequests(screenIntentGenerationRef.current)
     }
@@ -504,7 +475,7 @@ function App() {
     }
   }, [screen])
 
-  const loadProjectResult = useEffectEvent(async (projectId: string, runId: string | null = null) => {
+  const loadProjectResult = useEffectEvent(async (projectId: string, runId: string | null = null, openCoverage = false) => {
     const previousGeneration = projectLoadGenerationRef.current.current
     if (previousGeneration > 0) {
       void desktopApi
@@ -582,11 +553,14 @@ function App() {
         series_chains: null,
       }
       setResultSummary(summary)
+      const counts = summary.candidate_summary
+      if (counts) setProcessState(current => ({ ...current, flow: refreshQueue(current.flow, summary.run.run_id, counts) }))
       setResult(loaded)
       setResultIssueTotal(firstPage.total)
       appliedIssueQueryKeyRef.current = issueQueryKey({})
       const initialIssue = firstPage.items[0] ?? null
       setSelectedIssueId(initialIssue?.issue_id ?? null)
+      setCoverageOpen(openCoverage)
       setScreen("result")
     } catch (error) {
       if (!isCurrentRequest(projectLoadGenerationRef.current, generation)) {
@@ -771,7 +745,7 @@ function App() {
     if (logStream && logAutoFollowRef.current) {
       logStream.scrollTop = logStream.scrollHeight
     }
-  }, [processState.logs])
+  }, [processState.logs, screen])
 
   useEffect(() => {
     if (
@@ -792,108 +766,12 @@ function App() {
   }, [activeIssueQuery, activeIssueQueryKey, result?.run.run_id, screen])
 
   const applyProcessEvents = useEffectEvent((events: SidecarEvent[]) => {
-    if (!events.length) {
-      return
-    }
+    if (!events.length) return
+    const logs = events.map(formatSidecarLog)
     setProcessState((current) => {
-      let nextState: ProcessState = {
-        ...current,
-        logs: [...current.logs],
-        stageCards: current.stageCards.map((item) => ({ ...item })),
-        liveIssues: [...current.liveIssues],
-        completedProjects: [...current.completedProjects],
-        coverageByProject: [...current.coverageByProject],
-        flowDots: [...current.flowDots],
-      }
+      const nextState = { ...current, logs: [...current.logs, ...logs].slice(-MAX_PROCESS_LOG_LINES) }
       for (const event of events) {
-        nextState = {
-          ...nextState,
-          logs: [...nextState.logs, formatSidecarLog(event)].slice(-MAX_PROCESS_LOG_LINES),
-        }
-
-        if (event.event === "run_started") {
-          nextState.sessionId = event.session_id
-        }
-
-        if (event.event === "project_started") {
-          nextState.currentProjectRoot = event.project_root
-          nextState.currentProjectName = getPathBaseName(event.project_root)
-          nextState.currentProjectSheetCount = 0
-        }
-
-        if (event.event === "progress") {
-          nextState.activeStage = event.stage
-          nextState.progressRatio = stageProgress(event.stage)
-          if (event.stage === "scan") {
-            nextState.totalSheets = event.sheet_count ?? nextState.totalSheets
-            nextState.currentProjectSheetCount = event.sheet_count ?? nextState.currentProjectSheetCount
-          }
-          if (event.stage === "extract") {
-            nextState.flowDots = moveProjectFlowDots(
-              nextState.flowDots,
-              nextState.currentProjectRoot,
-              "superworks",
-            )
-          } else if (event.stage === "pair" || event.stage === "audit") {
-            nextState.flowDots = moveProjectFlowDots(
-              nextState.flowDots,
-              nextState.currentProjectRoot,
-              "coordination",
-            )
-          }
-          nextState.stageCards = nextState.stageCards.map((item) =>
-            item.stage === event.stage
-              ? {
-                  ...item,
-                  detail: summarizeProgress(event),
-                  done: false,
-                }
-              : stageOrder(item.stage) < stageOrder(event.stage)
-                ? { ...item, done: true }
-                : item,
-          )
-        }
-
-        if (event.event === "page_started" && event.stage === "convert") {
-          const projectName = nextState.currentProjectName ?? getPathBaseName(nextState.currentProjectRoot ?? inputRoot)
-          const id = `${nextState.currentProjectRoot ?? inputRoot}|${event.file_id}`
-          const dot: AuditFlowDot = {
-            id,
-            label: event.sheet_order != null ? `图${event.sheet_order}` : `图${formatLogDrawingName(event.filename)}`,
-            title: event.filename,
-            projectName,
-            projectRoot: nextState.currentProjectRoot ?? inputRoot,
-            phase: "input",
-            branch: null,
-            failed: false,
-          }
-          nextState.flowDots = [...nextState.flowDots.filter((item) => item.id !== id), dot].slice(-MAX_FLOW_DOTS)
-        }
-
-        if (event.event === "page_finished" && event.stage === "convert") {
-          nextState.completedPages = nextState.completedPages + 1
-          nextState.failedPages = nextState.failedPages + (isFailedPageStatus(event.status) ? 1 : 0)
-          const projectName = nextState.currentProjectName ?? getPathBaseName(nextState.currentProjectRoot ?? inputRoot)
-          const id = `${nextState.currentProjectRoot ?? inputRoot}|${event.file_id}`
-          const existingDot = nextState.flowDots.find((item) => item.id === id)
-          // demo_route 只由浏览器演示模式的模拟事件携带；真实事件没有逐页分流信息。
-          const branch = event.demo_route ?? null
-          if (branch && nextState.routeCounts) {
-            nextState.routeCounts = { ...nextState.routeCounts, [branch]: nextState.routeCounts[branch] + 1 }
-          }
-          const finishedDot: AuditFlowDot = {
-            id,
-            label: existingDot?.label ?? `图${formatLogDrawingName(event.filename)}`,
-            title: event.filename,
-            projectName,
-            projectRoot: nextState.currentProjectRoot ?? inputRoot,
-            phase: "superworks",
-            branch,
-            failed: isFailedPageStatus(event.status),
-          }
-          nextState.flowDots = [...nextState.flowDots.filter((item) => item.id !== id), finishedDot].slice(-MAX_FLOW_DOTS)
-        }
-
+        nextState.flow = advanceFlow(nextState.flow, event)
         if (event.event === "warning") {
           nextState.warningCount = nextState.warningCount + 1
         }
@@ -903,7 +781,6 @@ function App() {
         }
 
         if (event.event === "issue_found") {
-          nextState.totalIssueCount += 1
           nextState.liveIssues = [
             {
               issue_id: event.issue_id,
@@ -941,58 +818,6 @@ function App() {
             },
             ...nextState.liveIssues,
           ].slice(0, 50)
-        }
-
-        if (event.event === "audit_finished") {
-          if (nextState.currentProjectName) {
-            nextState.coverageByProject = upsertProjectCoverage(
-              nextState.coverageByProject,
-              nextState.currentProjectName,
-              event.coverage_ratio ?? null,
-            )
-          }
-        }
-
-        if (event.event === "project_stored") {
-          const storedProject: RecentProject = {
-              run_id: event.run_id,
-              session_id: nextState.sessionId ?? "session-runtime",
-              project_id: event.project_id,
-              project_name: event.project_name,
-              input_root: inputRoot,
-              artifact_dir: event.artifact_dir,
-              updated_at: new Date().toISOString(),
-              status: "completed",
-              sheet_count: event.sheet_count,
-              pair_count: event.pair_count,
-              issue_count: event.issue_count,
-              diagnostic_count: event.diagnostic_count,
-              coverage_ratio: event.coverage_ratio ?? null,
-          }
-          nextState.completedProjects = [
-            ...nextState.completedProjects.filter((project) => project.run_id !== storedProject.run_id),
-            storedProject,
-          ]
-          nextState.totalIssueCount = nextState.completedProjects.reduce((sum, project) => sum + project.issue_count, 0)
-          nextState.coverageByProject = upsertProjectCoverage(
-            nextState.coverageByProject,
-            event.project_name,
-            event.coverage_ratio ?? null,
-          )
-          nextState.flowDots = moveProjectFlowDots(nextState.flowDots, event.project_name, "result")
-        }
-
-        if (event.event === "run_finished") {
-          nextState.progressRatio = 1
-          nextState.stageCards = nextState.stageCards.map((item) => ({ ...item, done: true }))
-          nextState.completedProjects = event.projects
-          nextState.totalSheets = event.projects.reduce((sum, project) => sum + project.sheet_count, 0)
-          nextState.totalIssueCount = event.projects.reduce((sum, project) => sum + project.issue_count, 0)
-          nextState.coverageByProject = event.projects.map((project) => ({
-            projectName: project.project_name,
-            coverageRatio: project.coverage_ratio ?? null,
-          }))
-          nextState.flowDots = nextState.flowDots.map((dot) => ({ ...dot, phase: "result" }))
         }
       }
       return nextState
@@ -1073,28 +898,7 @@ function App() {
     setIsAnalyzing(true)
     setScreen("process")
     logAutoFollowRef.current = true
-    setProcessState({
-      sessionId: null,
-      progressRatio: 0.02,
-      activeStage: "scan",
-      totalSheets: 0,
-      currentProjectRoot: null,
-      currentProjectName: null,
-      currentProjectSheetCount: 0,
-      completedPages: 0,
-      failedPages: 0,
-      totalIssueCount: 0,
-      analysisIncomplete: false,
-      failureMessage: null,
-      warningCount: 0,
-      stageCards: defaultStageCards(),
-      logs: [],
-      liveIssues: [],
-      completedProjects: [],
-      coverageByProject: [],
-      flowDots: [],
-      routeCounts: desktopApi.isNative() ? null : { v1: 0, v2: 0 },
-    })
+    setProcessState(initialProcess(normalizedInputRoot))
 
     try {
       const payload = await desktopApi.analyzeSession({ inputRoot: normalizedInputRoot }, handleEvent)
@@ -1106,6 +910,8 @@ function App() {
         applyProcessEvents(processEventQueueRef.current)
         processEventQueueRef.current = []
       }
+      // The command reply also carries the committed counts if an event was missed.
+      setProcessState(current => ({ ...current, flow: finishFlow(current.flow, payload.projects) }))
       const refreshedProjects = await desktopApi.listRecentProjects()
       confirmedDeleteIdsRef.current = new Set()
       setRecentProjects(refreshedProjects)
@@ -1443,23 +1249,26 @@ function App() {
     }
   }
 
-  const screenTitle = screen === "launch" ? "项目" : screen === "process" ? "校验中" : screen === "result" ? "问题" : "设置"
+  const display = describeFlow(processState.flow, isAnalyzing,
+    processState.analysisIncomplete ? "分析未完成" : processState.failureMessage ? "校验失败" : null)
+  const processLabel = isAnalyzing ? "校验中" : "校验过程"
+  const screenTitle = screen === "launch" ? "项目" : screen === "process" ? processLabel : screen === "result" ? "问题" : "设置"
   const isNativeRuntime = desktopApi.isNative()
-  const sessionLabel = isAnalyzing
-    ? `正在校验 ${Math.round(processState.progressRatio * 100)}%`
-    : summaryProject?.project_name ?? "尚未打开项目"
-  const processStatusText = describeProcessStatus(processState, isAnalyzing)
-  const completedFlowSheets = processState.completedProjects.reduce((sum, project) => sum + project.sheet_count, 0)
-  const flowInputName = !isAnalyzing && processState.completedProjects.length && inputRoot.trim()
-    ? getPathBaseName(inputRoot)
-    : processState.currentProjectName ?? getPathBaseName(inputRoot)
-  const flowInputPageCount = !isAnalyzing && processState.completedProjects.length
-    ? completedFlowSheets
-    : processState.currentProjectSheetCount || processState.totalSheets
-  const flowCoverage: AuditFlowCoverage[] = processState.coverageByProject.map((item) => ({
-    projectName: item.projectName,
-    value: formatCoverageRatio(item.coverageRatio),
-  }))
+  const sessionLabel = display.running
+    ? `${display.stageLabel} · ${display.progress}%`
+    : screen === "process" ? getPathBaseName(display.root) || "等待开始" : summaryProject?.project_name ?? "尚未打开项目"
+  const processStatusText = describeProcessStatus(processState, display)
+
+  function openFlowResult(project: RecentProject, coverage = false) {
+    if (isAnalyzing || isLoadingProjectId || pendingDeleteIds.has(project.project_id)
+        || confirmedDeleteIdsRef.current.has(project.project_id)) return
+    if (result?.run.run_id === project.run_id && result.run.project_id === project.project_id) {
+      setCoverageOpen(coverage)
+      setScreen("result")
+      return
+    }
+    void loadProjectResult(project.project_id, project.run_id, coverage)
+  }
 
   return (
     <div className="shell">
@@ -1476,7 +1285,7 @@ function App() {
             项目
           </button>
           <button type="button" className={screen === "process" ? "nav-chip active" : "nav-chip"} onClick={() => navigateToScreen("process")}>
-            校验中
+            {processLabel}
           </button>
           <button type="button" className={screen === "result" ? "nav-chip active" : "nav-chip"} onClick={() => navigateToScreen("result")}>
             问题
@@ -1720,67 +1529,60 @@ function App() {
         {screen === "process" && (
           <section className="process-layout">
             <article className="panel process-stages panel-pad">
-                <div className="section-heading">
-                  <h3>正在做什么</h3>
-                  <span>{processStatusText}</span>
-                </div>
               <div className="process-status-banner">
-                <strong>{processState.analysisIncomplete ? "分析未完成" : processState.failureMessage ? "校验失败" : isAnalyzing ? "校验进行中" : processState.progressRatio >= 1 ? "校验已完成" : "等待开始"}</strong>
-                <span>{processStatusText}</span>
-                {!isAnalyzing && processState.progressRatio >= 1 ? (
-                  <button type="button" className="primary-button" onClick={() => setScreen("result")}>
-                    查看问题清单
-                  </button>
-                ) : null}
-                {!isNativeRuntime && !isAnalyzing ? (
+                <strong>{display.failure ?? (display.running ? "校验进行中"
+                  : display.complete ? display.failed ? `已结束 · ${display.failed} 张读取失败` : "校验已完成" : "等待开始")}</strong>
+                <span title={processStatusText}>{processStatusText}</span>
+                {!isNativeRuntime && !isAnalyzing && (
                   <button type="button" className="ghost-button" onClick={() => void handleAnalyzeClick(DEMO_INPUT_ROOT)}>
                     演示运行
                   </button>
-                ) : null}
-                {!isAnalyzing && (processState.failureMessage || processState.analysisIncomplete) && (
-                  <button type="button" className="primary-button" onClick={() => void handleAnalyzeClick()}>
+                )}
+                {!isAnalyzing && display.failure && (
+                  <button type="button" className="primary-button" onClick={() => void handleAnalyzeClick(display.root)}>
                     重新分析
                   </button>
                 )}
               </div>
-              <div className="stage-grid">
-                {processState.stageCards.map((card) => (
-                  <div key={card.stage} className={`stage-card ${processState.activeStage === card.stage ? "active" : ""} ${card.done ? "done" : ""}`}>
-                    <strong>{card.label}</strong>
+              <ol className="stage-grid" aria-label="校验阶段">
+                {display.cards.map((card, index) => (
+                  <li key={card.id} aria-current={card.active ? "step" : undefined}
+                    className={`stage-card ${card.active ? "active" : ""} ${card.warning ? "warning" : card.done ? "done" : ""}`}>
+                    <strong><b aria-hidden="true">{card.warning ? "!" : card.done ? "✓" : index + 1}</b>{card.label}</strong>
                     <span>{card.detail}</span>
-                  </div>
+                  </li>
                 ))}
-              </div>
+              </ol>
             </article>
 
             <article className="panel process-progress panel-pad">
-                <div className="section-heading">
-                  <h3>总体进度</h3>
-                  <span>{Math.round(processState.progressRatio * 100)}%</span>
-                </div>
-              <div className="progress-bar">
-                <div className="progress-fill" style={{ width: `${Math.round(processState.progressRatio * 100)}%` }} />
+              <div className="section-heading">
+                <h3>阶段进度</h3>
+                <span>{display.progress}%</span>
+              </div>
+              <div className="progress-bar" role="progressbar" aria-label="阶段进度" aria-valuenow={display.progress}>
+                <div className="progress-fill" style={{ width: `${display.progress}%` }} />
               </div>
               <div className="progress-meta">
                 <div className="metric-inline">
-                  <strong>{isAnalyzing ? processState.currentProjectSheetCount || processState.totalSheets : processState.totalSheets}</strong>
-                  <span>{isAnalyzing ? "当前项目图纸" : "图纸总数"}</span>
+                  <strong>{display.sheets}</strong>
+                  <span>{display.complete ? "图纸总数" : "已扫描图纸"}</span>
                 </div>
-                <div className="metric-inline">
-                  <strong>{processState.completedPages}</strong>
+                <div className="metric-inline" title="含已转换、复用、跳过及失败的图纸">
+                  <strong>{display.processed}</strong>
                   <span>已处理</span>
                 </div>
                 <div className="metric-inline">
-                  <strong>{processState.failedPages}</strong>
-                  <span>处理失败</span>
+                  <strong>{display.failed}</strong>
+                  <span>读取失败</span>
                 </div>
                 <div className="metric-inline">
                   <strong>{processState.warningCount}</strong>
-                  <span>提醒</span>
+                  <span>运行提醒</span>
                 </div>
                 <div className="metric-inline">
-                  <strong>{processState.totalIssueCount}</strong>
-                  <span>已发现问题</span>
+                  <strong>{display.issues}</strong>
+                  <span>接线告警</span>
                 </div>
               </div>
             </article>
@@ -1788,8 +1590,9 @@ function App() {
             <article className="panel process-live-issues">
               <div className="panel-pad" style={{ paddingBottom: 0 }}>
                 <div className="section-heading">
-                  <h3>边校验边发现的问题</h3>
-                  <span>{processState.liveIssues.length} 条</span>
+                  <h3>实时接线告警</h3>
+                  <span>{display.issues > processState.liveIssues.length
+                    ? `最近 ${processState.liveIssues.length} 条 · 共 ${display.issues} 条` : `${display.issues} 条`}</span>
                 </div>
               </div>
               <div className="table-wrap">
@@ -1831,7 +1634,11 @@ function App() {
                       <tr>
                         <td colSpan={5}>
                           <div className="empty-state">
-                            {isAnalyzing ? "正在识别图纸，发现问题后会显示在这里。" : "开始校验后，发现的问题会实时出现在这里。"}
+                            {isAnalyzing ? "正在识别图纸，发现问题后会显示在这里。"
+                              : processState.analysisIncomplete || processState.failureMessage ? "校验未完整结束，请查看运行提示。"
+                              : display.complete && display.issues ? "请打开问题清单查看接线告警。"
+                              : display.complete ? "本次未列出接线告警。候选端口的核对结果在右侧单独显示。"
+                              : "开始校验后，发现的问题会实时出现在这里。"}
                           </div>
                         </td>
                       </tr>
@@ -1859,23 +1666,37 @@ function App() {
             </article>
 
             <AuditFlowDiagram
-              projectName={flowInputName || "等待读取项目"}
-              pageCount={flowInputPageCount}
-              processedPages={processState.completedPages}
-              coordinatedPages={processState.activeStage === "pair" || processState.activeStage === "audit" || processState.progressRatio >= 1 ? processState.completedPages : 0}
-              routeCounts={processState.routeCounts}
-              totalIssues={processState.totalIssueCount}
-              coverageByProject={flowCoverage}
-              activeStage={processState.activeStage}
-              isAnalyzing={isAnalyzing}
-              isComplete={!isAnalyzing && processState.progressRatio >= 1}
-              flowDots={processState.flowDots}
+              flow={display}
+              inputName={getPathBaseName(display.root || inputRoot)}
+              projects={display.projects.map(project => ({
+                project,
+                coverage: formatCoverageRatio(project.coverage_ratio),
+                deleted: confirmedDeleteIdsRef.current.has(project.project_id),
+                busy: isAnalyzing || !!isLoadingProjectId || pendingDeleteIds.has(project.project_id),
+              }))}
+              onOpen={openFlowResult}
             />
           </section>
         )}
 
         {screen === "result" && (
           <section className="result-layout">
+            {coverageOpen && result && (
+              <CoverageReview
+                key={result.run.run_id}
+                projectId={result.run.project_id}
+                runId={result.run.run_id}
+                clientSessionId={previewClientSessionId}
+                clientSessionEpoch={previewClientSessionEpoch}
+                previewMode={previewMode}
+                onSummary={candidate_summary => {
+                  const runId = result.run.run_id
+                  setResultSummary(previous => previous?.run.run_id === runId ? { ...previous, candidate_summary } : previous)
+                  setProcessState(current => ({ ...current, flow: refreshQueue(current.flow, runId, candidate_summary) }))
+                }}
+                onClose={() => setCoverageOpen(false)}
+              />
+            )}
             {result?.run.metadata?.clean_conclusion_allowed === false && (
               <div className="panel" role="status">
                 <strong>分析未完成</strong>
@@ -1943,8 +1764,9 @@ function App() {
                   <span className="tb-project" title={summaryProject?.project_name ?? undefined}>
                     {summaryProject?.project_name ?? "未加载项目"}
                   </span>
-                  <span className="tb-coverage" aria-label="识别覆盖率与未闭合诊断">
-                    覆盖率 <strong>{formatCoverageRatio(recognitionSummary?.coverage_ratio)}</strong>
+                  <span className="tb-coverage" aria-label="文字归类率与未闭合诊断"
+                    title="校验范围内已归类的文字占比，包含排除项。端口核实情况见识别覆盖。">
+                    文字归类率 <strong>{formatCoverageRatio(recognitionSummary?.coverage_ratio)}</strong>
                     <span className="tb-sep">·</span>
                     {recognitionSummary?.unclosed_count ?? 0} 处未闭合
                     <span className="tb-sep">·</span>
@@ -1981,10 +1803,10 @@ function App() {
                       </div>
                       {recognitionSummary.by_page?.length ? (
                         <div className="diagnostic-page-summary">
-                          <strong>逐页覆盖</strong>
+                          <strong>逐页文字归类</strong>
                           {recognitionSummary.by_page.map((page) => (
                             <span key={page.sheet_id ?? page.sheet_no ?? page.filename ?? "page"}>
-                              {resolveSheetName({ filename: page.filename, sheetNo: page.sheet_no }).name} · 覆盖率 {formatCoverageRatio(page.coverage_ratio)} · {page.unclosed_count} 处未闭合
+                              {resolveSheetName({ filename: page.filename, sheetNo: page.sheet_no }).name} · 文字归类率 {formatCoverageRatio(page.coverage_ratio)} · {page.unclosed_count} 处未闭合
                             </span>
                           ))}
                         </div>
@@ -2045,7 +1867,7 @@ function App() {
                       ) : null}
                     </div>
                   ) : (
-                    <p className="muted">当前项目未提供识别覆盖率诊断摘要。</p>
+                    <p className="muted">当前项目未提供文字归类和未闭合诊断摘要。</p>
                   )}
                 </details>
                 {result?.series_chains ? (
@@ -2064,6 +1886,17 @@ function App() {
                   </span>
                 ) : null}
                 </div>
+                <button
+                  type="button"
+                  className="primary-button tb-small-button"
+                  disabled={!result?.run.run_id}
+                  onClick={() => setCoverageOpen(true)}
+                  title={resultSummary?.candidate_summary
+                    ? `候选端口 ${resultSummary.candidate_summary.total} 个，自动核实 ${resultSummary.candidate_summary.automatic} 个，人工已处理 ${resultSummary.candidate_summary.human} 个`
+                    : "查看端口和导线的识别情况"}
+                >
+                  识别覆盖{!!resultSummary?.candidate_summary?.total && ` · 待核 ${resultSummary.candidate_summary.pending}`}
+                </button>
                 <button
                   type="button"
                   className="ghost-button tb-small-button tb-toggle"
@@ -2489,56 +2322,9 @@ function App() {
   )
 }
 
-function defaultStageCards(): RunStageCard[] {
-  return [
-    { stage: "scan", label: "扫描", detail: "查找项目与图纸文件", done: false },
-    { stage: "convert", label: "转换", detail: "图纸格式转换", done: false },
-    { stage: "extract", label: "识别", detail: "识别文字、导线与端子", done: false },
-    { stage: "pair", label: "配对", detail: "建立端子连接关系", done: false },
-    { stage: "audit", label: "检查", detail: "按电气规则核对", done: false },
-    { stage: "render", label: "整理", detail: "整理结果与定位信息", done: false },
-  ]
-}
-
-function stageProgress(stage: string): number {
-  const order = ["scan", "convert", "extract", "pair", "audit", "render"]
-  const index = order.indexOf(stage)
-  return index < 0 ? 0 : (index + 1) / order.length
-}
-
-function stageOrder(stage: string): number {
-  return ["scan", "convert", "extract", "pair", "audit", "render"].indexOf(stage)
-}
-
 function getPathBaseName(path: string): string {
   const segments = path.replace(/[\\/]+$/, "").split(/[\\/]+/)
   return segments[segments.length - 1] || path
-}
-
-function moveProjectFlowDots(
-  dots: AuditFlowDot[],
-  projectKey: string | null,
-  phase: AuditFlowDot["phase"],
-): AuditFlowDot[] {
-  if (!projectKey) {
-    return dots
-  }
-  return dots.map((dot) =>
-    dot.projectRoot === projectKey || dot.projectName === projectKey
-      ? { ...dot, phase }
-      : dot,
-  )
-}
-
-function upsertProjectCoverage(
-  coverage: ProcessState["coverageByProject"],
-  projectName: string,
-  coverageRatio: number | null,
-): ProcessState["coverageByProject"] {
-  return [
-    ...coverage.filter((item) => item.projectName !== projectName),
-    { projectName, coverageRatio },
-  ]
 }
 
 function labelStage(stage: string): string {
@@ -2561,13 +2347,16 @@ function summarizeProgress(event: SidecarEvent): string {
     return `已发现 ${event.file_count ?? 0} 个文件、${event.sheet_count ?? 0} 张图纸`
   }
   if (event.stage === "convert") {
-    return `待转换 ${event.file_count ?? 0} 张图纸`
+    const counts = event.conversion_counts
+    return counts ? `转换 ${counts.converted ?? 0} 张 · 复用 ${counts.cached ?? 0} 张 · 跳过 ${counts.skipped ?? 0} 张`
+      : `待转换 ${event.file_count ?? 0} 张图纸`
   }
   if (event.stage === "extract") {
     return `已识别 ${event.text_count ?? 0} 处文字、${event.line_count ?? 0} 条线段`
+      + (event.reused_page_count ? ` · 复用 ${event.reused_page_count} 页图元` : "")
   }
   if (event.stage === "pair") {
-    return `已建立 ${event.pair_count ?? 0} 组端子连接`
+    return `识别到 ${event.pair_count ?? 0} 组端子配对`
   }
   if (event.stage === "audit") {
     return `已发现 ${event.issue_count ?? 0} 个问题`
@@ -2581,9 +2370,28 @@ function formatSidecarLog(event: SidecarEvent): string {
     case "run_started":
       return `[${stamp}] 开始校验`
     case "project_started":
-      return `[${stamp}] 正在处理项目`
+      return `[${stamp}] 正在处理项目 · ${getPathBaseName(event.project_root)}`
+    case "project_finished":
+      return `[${stamp}] 已完成图纸识别 · ${getPathBaseName(event.project_root)}`
+    case "incomplete_extraction":
+      return `[${stamp}] ${event.incomplete_page_count} 张图纸读取不完整，本次不生成最终分流结果`
+    case "workspace_compacted":
+      return `[${stamp}] 已整理工作目录`
     case "project_artifacts_ready":
-      return `[${stamp}] 图纸数据已准备就绪`
+      return `[${stamp}] 开始全局接线校验`
+    case "ranker_started":
+      return `[${stamp}] 正在本机核对引线方向与端子标注`
+    case "ranker_finished": {
+      const r = event.summary
+      const lead = r.lead_checks
+      return `[${stamp}] ` + [
+        r.status === "unavailable" ? "文字模型不可用，接线校验照常进行"
+          : `文字排序 ${r.ranked} 组 · 引用分歧 ${r.different} 组 · 未定位 ${r.missing_target ?? 0} 组 · ${r.elapsed_ms} ms`,
+        lead?.reasons?.lead_unavailable ? `方向模型不可用 ${lead.reasons.lead_unavailable} 项`
+          : lead?.ranked != null ? `方向比较 ${lead.ranked} 项` : "",
+        lead && `局部吻合 ${lead.supported} / ${lead.candidates} 项，等待全局校验`,
+      ].filter(Boolean).join(" · ")
+    }
     case "progress":
       return `[${stamp}] ${labelStage(event.stage)} · ${summarizeProgress(event)}`
     case "page_started":
@@ -2607,8 +2415,11 @@ function formatSidecarLog(event: SidecarEvent): string {
     }
     case "audit_finished":
       return `[${stamp}] 检查完成 · 共 ${event.issue_count} 个问题`
-    case "project_stored":
-      return `[${stamp}] 结果已保存 · ${event.project_name} · ${event.issue_count} 个问题`
+    case "project_stored": {
+      const counts = event.candidate_summary
+      return `[${stamp}] 结果已保存 · ${event.project_name} · 接线告警 ${event.issue_count} 条`
+        + (counts ? ` · 自动核实 ${counts.automatic} · 待复核 ${counts.pending} · 人工已处理 ${counts.human}` : "")
+    }
     case "run_finished":
       return `[${stamp}] 校验结束 · 共 ${event.project_count} 个项目`
     default:
@@ -2690,7 +2501,7 @@ function humanizeRuntimeMessage(message: string | null | undefined): string {
   // Common converter / pipeline English leaks.
   const replacements: Array<[RegExp, string]> = [
     [/missing converter/gi, "缺少转换工具"],
-    [/invalid header/gi, "文件头异常"],
+    [/non-standard DWG header|invalid header/gi, "文件头异常"],
     [/timed? out/gi, "处理超时"],
     [/permission denied/gi, "无访问权限"],
     [/not found/gi, "未找到"],
@@ -2775,6 +2586,7 @@ function resolveHandlingClass(issue: Pick<IssueSummary, "handling_class" | "rule
     return "error"
   }
   const ruleDefaults: Record<string, string> = {
+    "R-TERMINAL-IDENTITY": "review",
     "R-CROSS-PAGE-CONFLICT": "error",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "error",
     "R-SEMANTIC-MAPPING-CONFLICT": "error",
@@ -2815,24 +2627,19 @@ function isSeriousSeverity(value: string | null | undefined): boolean {
   return ["critical", "error", "high", "major"].includes(key)
 }
 
-function describeProcessStatus(state: ProcessState, analyzing: boolean): string {
-  if (state.analysisIncomplete) {
-    return "部分图纸读取未完成，上一份成功快照保持可用。"
+function describeProcessStatus(state: ProcessState, display: FlowDisplay): string {
+  if (state.analysisIncomplete) return "部分图纸读取未完成，上一份成功结果仍可用。"
+  if (state.failureMessage) return "本次校验失败，上一份成功结果仍可用。"
+  if (display.complete) {
+    const parts = [`${display.projects.length} 个项目`, `接线告警 ${display.issues} 条`]
+    if (display.queue) parts.push(`端口待复核 ${display.queue.pending} 项`)
+    return parts.join(" · ")
   }
-  if (state.failureMessage) {
-    return "本次校验失败，上一份成功快照保持可用。"
-  }
-  if (!analyzing && state.completedProjects.length) {
-    return `校验完成：${state.completedProjects.length} 个项目，共发现 ${state.liveIssues.length} 个问题`
-  }
-  if (!analyzing) {
-    return "等待开始校验"
-  }
-  const stageLabel = labelStage(state.activeStage)
-  if (state.totalSheets > 0) {
-    return `${stageLabel}中 · 已完成 ${state.completedPages}/${state.totalSheets} 张图纸`
-  }
-  return `${stageLabel}中`
+  if (!display.running) return "选择项目文件夹后开始校验"
+  const page = display.page?.name
+  const subject = display.stage === "audit" || display.stage === "render"
+    ? `${display.expected} 个项目` : getPathBaseName(display.currentRoot)
+  return [display.stageLabel, subject, page].filter(Boolean).join(" · ")
 }
 
 function shortenPath(path: string, max = 48): string {
@@ -3098,13 +2905,6 @@ function labelBreakdownKey(key: string): string {
     .replace(/\bright\b/gi, "右")
 }
 
-function isFailedPageStatus(status: string | null | undefined): boolean {
-  if (!status) {
-    return false
-  }
-  return !["converted", "cached", "skipped"].includes(status)
-}
-
 function describeInputRoot(inputRoot: string): { title: string; detail: string; tone: "ready" | "warn" } {
   const value = inputRoot.trim()
   if (!value) {
@@ -3210,6 +3010,7 @@ function labelRule(value: string | null | undefined): string {
     return "未分类"
   }
   const map: Record<string, string> = {
+    "R-TERMINAL-IDENTITY": "端子身份待确认",
     "R-CROSS-PAGE-CONFLICT": "同一端子跨图接线不一致",
     "R-TABLE-MAPPING-SOURCE-CONFLICT": "端子表与图内连线不一致",
     "R-SEMANTIC-MAPPING-CONFLICT": "端子含义对应不一致",
@@ -3237,6 +3038,7 @@ function labelIssueType(value: string | null | undefined): string {
     return "-"
   }
   const map: Record<string, string> = {
+    terminal_identity_gap: "端子身份待确认",
     pair_missing_side: "导线只识别到一端",
     pair_low_confidence: "导线两端配对不确定",
     duplicate_same_line: "同一导线重复标注",
