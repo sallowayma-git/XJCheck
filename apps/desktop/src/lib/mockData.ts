@@ -642,7 +642,7 @@ export async function emitMockAnalyzeSessionEvents(
 
   await emit({ event: "ranker_started", project_id: project.project_id }, 850)
   await emit({ event: "ranker_finished", project_id: project.project_id, summary: {
-    status: "complete", version: "演示", ranked: 108, agreed: 107, different: 1, elapsed_ms: 43,
+    status: "complete", ranked: 10, elapsed_ms: 43,
     audit_eligible: false, lead_checks: { candidates: 14, ranked: 10, supported: 9, lead_version: "演示" },
   } }, 850)
   await emit({ event: "project_artifacts_ready", session_id: project.session_id, project_dir: project.artifact_dir }, 450)
@@ -679,7 +679,7 @@ export async function emitMockAnalyzeSessionEvents(
   )
   await emit({ event: "audit_finished", project_dir: project.artifact_dir, issue_count: project.issue_count }, 550)
   const demoProject: RecentProject = { ...project, coverage_ratio: 0.967,
-    candidate_summary: { total: 14, automatic: 8, pending: 6, human: 0, reasons: { audit_conflict: 1 } } }
+    candidate_summary: { total: 14, automatic: 8, pending: 6, human: 0, network: { intervened: 10, solved: 4, manual: 6 }, reasons: { audit_conflict: 1 } } }
   await emit(
     {
       event: "project_stored",

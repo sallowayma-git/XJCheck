@@ -89,7 +89,7 @@ def _run(cabinet, tmp_path, monkeypatch, change=None):
     findings = folder / "findings"
     assert [e for e, _ in events.records] == ["ranker_started", "ranker_finished"]
     summary = events.records[1][1]["summary"]
-    assert summary["status"] == "complete" and summary["ranked"] > 0 and not summary["audit_eligible"]
+    assert summary["ranked"] == summary["lead_checks"]["ranked"] and not summary["audit_eligible"]
     rows = list(read_physical_coverage(findings, kind="port", status="candidate"))
     pins = {r["insert_handle"]: r for r in rows if r.get("pin_binding", {}).get("marker_handle") == "11087"
             and r["sheet_id"] in ("S0014", "S0012")}

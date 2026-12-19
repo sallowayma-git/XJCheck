@@ -100,7 +100,7 @@
   stroke-linejoin: round;
 }
 
-.flow-input, .flow-pair, .flow-engines, .flow-arrow, .flow-links { grid-column: 1 / -1; }
+.flow-experts, .flow-audit, .flow-input, .flow-pair, .flow-engines, .flow-arrow, .flow-links { grid-column: 1 / -1; }
 .flow-input { width: 86%; justify-self: center; background: var(--surface-1); }
 .flow-input strong, .flow-page, .flow-projects > div > span:first-child {
   overflow: hidden;
@@ -189,27 +189,10 @@
   color: #255f53;
 }
 .flow-experts .flow-label strong, .flow-queue .flow-outcome strong { color: #164d42; }
-.flow-models {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  background: #fffefa;
-  border: 1px solid #c6dcd2;
-  border-radius: var(--radius-sm);
-}
-
-.flow-models > div {
-  display: grid;
-  gap: 1px;
-  padding: 6px 8px;
-  align-content: start;
-}
-.flow-models > div + div { border-left: 1px solid #c6dcd2; }
-.flow-models span { color: var(--text-secondary); line-height: 1.35; }
-.flow-models small { color: #50685e; font-family: var(--font-mono); font-size: .88em; }
 .flow-local { font-weight: 600; }
 .flow-audit, .flow-issues { align-items: flex-start; }
-.flow-audit { gap: 14px; }
-.flow-audit > span { max-width: 14em; line-height: 1.6; }
+.flow-audit { gap: 5px; }
+.flow-audit > span { line-height: 1.6; }
 .flow-audit > strong { font-size: .96em; color: var(--text-muted); }
 
 .flow-outcome { flex-wrap: wrap; gap: 3px 6px; }
@@ -260,12 +243,9 @@
   .flow-native span { justify-self: center; }
   .flow-pair { justify-content: center; gap: 3px 12px; }
   .flow-node:not(.flow-engines) { padding-inline: 8px; }
-  .flow-models > div { padding-inline: 5px; }
 }
 
 @container (max-width: 420px) {
-  .flow-models { grid-template-columns: 1fr; }
-  .flow-models > div + div { border-left: 0; border-top: 1px solid #c6dcd2; }
   .flow-icon { display: none; }
   .flow-label { flex-wrap: wrap; gap: 3px; }
   .flow-input .flow-label { flex-wrap: nowrap; }
@@ -275,7 +255,6 @@
   .flow-heading { padding-bottom: 6px; }
   .flow-stage { padding-top: 8px; }
   .flow-diagram .flow-node { padding-block: 6px; gap: 5px; }
-  .flow-models > div { padding-block: 4px; }
   .flow-note { margin: 8px 0; }
 }
 
