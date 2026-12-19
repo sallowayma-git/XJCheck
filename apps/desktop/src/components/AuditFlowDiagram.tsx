@@ -29,19 +29,15 @@ function Heading({ icon, title, children }: { icon: ReactNode; title: string; ch
   )
 }
 
-// The model comparison has no path to the issue list. Only global checks
-// can send a wire finding to both the list and the candidate review queue.
-function Connections({ split, left, right }: { split?: boolean; left: boolean; right: boolean }) {
+function Connections({ left, right }: { left: boolean; right: boolean }) {
   return (
     <div className="flow-links" aria-hidden="true">
       <svg viewBox="0 0 100 24" preserveAspectRatio="none">
-        <path className={left ? "live" : ""} d={split ? "M50 0 V6 Q50 10 48 10 H32 Q30 10 30 15 V24" : "M30 0 V24"} />
-        <path className={right ? "live" : ""} d={split ? "M50 0 V6 Q50 10 52 10 H78 Q80 10 80 15 V24" : "M80 0 V24"} />
-        {!split && <path className={left ? "live" : ""} d="M80 0 V6 Q80 11 78 11 H45 Q43 11 43 16 V24" />}
+        <path className={left ? "live" : ""} d="M50 0 V6 Q50 10 48 10 H32 Q30 10 30 15 V24" />
+        <path className={right ? "live" : ""} d="M50 0 V6 Q50 10 52 10 H78 Q80 10 80 15 V24" />
       </svg>
       <i className={left ? "live" : ""} style={{ left: "30%" }} />
       <i className={right ? "live" : ""} style={{ left: "80%" }} />
-      {!split && <i className={left ? "live" : ""} style={{ left: "43%" }} />}
     </div>
   )
 }
@@ -112,7 +108,7 @@ export function AuditFlowDiagram({ flow, inputName, projects, onOpen }: Props) {
         </button>}
         <span role="status" className={`flow-status ${failure || flow.failed ? "failed" : complete ? "complete" : running ? "running" : ""}`}>{status}</span>
       </div>
-      <div ref={scroll} className="flow-stage" tabIndex={0} role="region" aria-label="图纸识别、双模型核对与全局接线校验">
+      <div ref={scroll} className="flow-stage" tabIndex={0} role="region" aria-label="图纸识别、疑难接线与全局接线校验">
         <div className="flow-diagram">
           <div className="flow-node flow-input" data-active={active("scan", "convert")}>
             <Heading icon={<IconSheets />} title={inputTitle}>
@@ -137,27 +133,14 @@ export function AuditFlowDiagram({ flow, inputName, projects, onOpen }: Props) {
             </Heading>
             <div className="flow-path">物理针脚 <span>→</span> 连续引线 <span>→</span> 对端号码</div>
           </div>
-          <Connections split left={rank.active} right={active("audit")} />
+          <div className="flow-arrow" data-live={rank.active} aria-hidden="true" />
           <div className="flow-node flow-experts" data-active={rank.active}>
-            <Heading icon={<IconNetwork />} title="端侧神经网络">
-              {rank.partial && !rank.active && rank.received > 0 && <span>数据不全</span>}
-            </Heading>
-            <div className="flow-models">
-              <div title={rank.textVersion || undefined}>
-                <strong>文字模型</strong>
-                <span>{failure || (!complete && !rank.received) ? "比较端子标注" : rank.text}</span>
-                {rank.textVersion && <small>{rank.textVersion}</small>}
-              </div>
-              <div title={rank.leadVersion || undefined}>
-                <strong>方向模型</strong>
-                <span>{failure || (!complete && !rank.received) ? "沿引线比较对端" : rank.lead}</span>
-                {rank.leadVersion && <small>{rank.leadVersion}</small>}
-              </div>
-            </div>
-            <div className="flow-local" title={rank.detail}>{local}</div>
+            <Heading icon={<IconNetwork />} title="仅对规则未解决的引线推理" />
+            <div className="flow-local">{local}</div>
           </div>
+          <div className="flow-arrow" data-live={active("audit")} aria-hidden="true" />
           <div className="flow-node flow-audit" data-active={active("audit")}>
-            <Heading icon={<IconReport />} title="全局接线校验" />
+            <Heading icon={<IconReport />} title="独立证据与全局接线校验" />
             <span>核对跨页去向、端子配对和分支依据</span>
             <strong>{issueReady ? "已完成校验" : failure ? "未完成" : active("audit") ? "正在校验" : "等待校验"}</strong>
           </div>

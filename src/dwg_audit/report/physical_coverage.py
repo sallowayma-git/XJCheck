@@ -5,7 +5,6 @@ import json
 
 from dwg_audit.audit.physical_coverage import build_physical_coverage
 from dwg_audit.candidate_decision import assess_candidates
-from dwg_audit.terminal_label_ranker import compare_terminal_labels
 
 
 DETAILS_NAME = "physical_coverage.jsonl.gz"
@@ -22,8 +21,9 @@ def write_physical_coverage(artifacts, findings_dir, *, sw_audit, config, page_c
     project_id = coverage.summary["project_id"]
     if event_sink is not None:
         event_sink.emit("ranker_started", project_id=project_id)
-    ranking = compare_terminal_labels(artifacts, coverage)
-    ranking["lead_checks"] = assess_candidates(artifacts, coverage)
+    checks = assess_candidates(artifacts, coverage)
+    ranking = dict(status="complete" if checks["ranked"] else "no_candidates", lead_checks=checks,
+                   ranked=checks["ranked"], elapsed_ms=checks["elapsed_ms"], audit_eligible=False)
     coverage.summary["neural_ranker"] = ranking
     if event_sink is not None:
         event_sink.emit("ranker_finished", project_id=project_id, summary=ranking)

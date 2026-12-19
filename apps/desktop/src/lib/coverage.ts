@@ -273,7 +273,7 @@ export type CoverageItem = {
   pin_binding?: PinBinding
   label_ranking?: LabelRanking
   lead_trace?: {
-    status: "verified" | "review"
+    status: "verified" | "offset" | "review"
     path?: { handle: string; junction?: string }[]
     peer?: PinBinding["peer"]
     device?: PinBinding["device"]
@@ -290,10 +290,10 @@ export type CoverageItem = {
   candidate_decision?: {
     status: "review" | "automatic"
     reason: string
-    scope?: "internal_lead" | "component_pin"
+    scope?: "internal_lead" | "component_pin" | "physical_lead"
     issue_ids?: string[]
     conflicting_items?: (Decision & { item_id: string; handle?: string; kind: "port" | "wire" })[]
-    lead?: { status: string; size?: number; version?: string }
+    lead?: { status: string; size?: number; version?: string; suggestion?: string }
     text?: string
   }
 }
@@ -319,13 +319,16 @@ export type CoveragePage = ResponseRun & {
   available: boolean
   candidate_summary?: {
     total: number; pending: number; automatic: number; human: number
-    path: number; internal: number; lead_expert: number; text_expert: number
+    path: number; internal: number; problems?: number
+    network?: { intervened: number; solved: number; manual: number }
     reasons: Record<string, number>
   }
   machine_summary?: MachineSummary
   summary?: { ports?: CoverageMetric; wires?: CoverageMetric; neural_ranker?: RankingSummary; pin_bindings?: {
     physical_pins: number; named_component_pins: number; named_peers: number; contact_roles?: number
   } }
+  problem_count?: number | null
+  group_sizes?: number[] | null
   items: CoverageItem[]
   sheets: CoverageSheet[]
   total: number

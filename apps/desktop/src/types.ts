@@ -1,6 +1,7 @@
 export type IssueStatus = "open" | "ignored" | "resolved" | "false_positive" | string
 
 export type CandidateSummary = {
+  network?: { intervened: number; solved: number; manual: number }
   total: number
   pending: number
   automatic: number

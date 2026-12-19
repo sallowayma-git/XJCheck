@@ -2380,17 +2380,10 @@ function formatSidecarLog(event: SidecarEvent): string {
     case "project_artifacts_ready":
       return `[${stamp}] 开始全局接线校验`
     case "ranker_started":
-      return `[${stamp}] 正在本机核对引线方向与端子标注`
+      return `[${stamp}] 正在核对规则未解决的疑难引线`
     case "ranker_finished": {
-      const r = event.summary
-      const lead = r.lead_checks
-      return `[${stamp}] ` + [
-        r.status === "unavailable" ? "文字模型不可用，接线校验照常进行"
-          : `文字排序 ${r.ranked} 组 · 引用分歧 ${r.different} 组 · 未定位 ${r.missing_target ?? 0} 组 · ${r.elapsed_ms} ms`,
-        lead?.reasons?.lead_unavailable ? `方向模型不可用 ${lead.reasons.lead_unavailable} 项`
-          : lead?.ranked != null ? `方向比较 ${lead.ranked} 项` : "",
-        lead && `局部吻合 ${lead.supported} / ${lead.candidates} 项，等待全局校验`,
-      ].filter(Boolean).join(" · ")
+      const count = event.summary.lead_checks?.ranked
+      return `[${stamp}] ${count == null ? "网络统计不可用" : `网络介入 ${count} 项`}，等待全局校验`
     }
     case "progress":
       return `[${stamp}] ${labelStage(event.stage)} · ${summarizeProgress(event)}`

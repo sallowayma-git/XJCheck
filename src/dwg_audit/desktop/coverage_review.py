@@ -136,6 +136,39 @@ def _observed_targets(item, targets):
     return matches
 
 
+_CONFLICTS = {
+    "audit_conflict", "human_conflict", "conflicting_pairs", "conflicting_references", "open_references",
+    "record_number_mismatch", "route_reference_mismatch", "undeclared_branch", "foreign_branch",
+    "competing_wire_records", "competing_peer_markers", "record_wires_disconnected", "junction_unproven",
+}
+
+
+def _problem(item):
+    binding = item.get("pin_binding") or {}
+    decision = item.get("candidate_decision") or {}
+    reason = decision.get("reason", "trace_unavailable")
+    if item.get("decision") and reason != "human_conflict":
+        reason = "human_uncertain"
+    return item.get("definition") or "", binding.get("local_number") or "", reason
+
+
+def _priority(item):
+    lead = (item.get("candidate_decision") or {}).get("lead") or {}
+    if _problem(item)[2] in _CONFLICTS or lead.get("status") == "different":
+        return 0
+    return 1 if lead.get("suggestion") else 2
+
+
+def _problem_page(items, offset, limit):
+    # Page by complete problems after filtering. Keep the original item IDs
+    # and never persist a group key as evidence or as a review target.
+    groups = defaultdict(list)
+    for item in sorted(items, key=lambda i: (_priority(i), _problem(i), i["sheet_id"], i["item_id"])):
+        groups[_problem(item)].append(item)
+    page = list(groups.values())[offset:offset + limit]
+    return [i for group in page for i in group], len(groups), [len(group) for group in page]
+
+
 class CoverageReview:
     def __init__(self, conn, project_id, run_id, labels=None):
         run = conn.execute("SELECT metadata_json FROM runs WHERE project_id=? AND run_id=?",
@@ -192,6 +225,7 @@ class CoverageReview:
         rows = self.conn.execute("SELECT i.payload,r.decision " + _CURRENT +
                                  " AND i.kind='port' AND i.status='candidate'", self.params)
         states, reasons, counts, overrides = {}, Counter(), Counter(), {}
+        problems = set()
         for row in rows:
             item = _item(row)
             key = item["item_id"]
@@ -220,16 +254,23 @@ class CoverageReview:
                 state = "automatic"
                 counts["path"] += len(trace["path"]) > 1
                 counts["internal"] += support["scope"] == "internal_lead"
-                counts["lead_expert"] += support["lead"]["status"] == "agrees"
-                counts["text_expert"] += support["text"] == "agrees"
             else:
                 state = "pending"
                 reasons[support.get("reason", "trace_unavailable")] += 1
+            if state == "pending":
+                if key in overrides:
+                    item["candidate_decision"] = overrides[key]
+                problems.add(_problem(item))
+            if (support.get("lead") or {}).get("version"):
+                counts["intervened"] += 1
+                counts["solved"] += state == "automatic"
             states[key] = state
             counts[state] += 1
-        summary = {name: counts[name] for name in ("pending", "automatic", "human", "internal",
-                                                    "path", "lead_expert", "text_expert")}
-        return states, overrides, dict(summary, total=len(states), reasons=dict(reasons.most_common()))
+        summary = {name: counts[name] for name in ("pending", "automatic", "human", "internal", "path")}
+        network = dict(intervened=counts["intervened"], solved=counts["solved"],
+                       manual=counts["intervened"] - counts["solved"])
+        return states, overrides, dict(summary, total=len(states), problems=len(problems),
+                                       network=network, reasons=dict(reasons.most_common()))
 
     def candidate_summary(self):
         return self._candidates()[2]
@@ -296,16 +337,25 @@ class CoverageReview:
             query += " AND r.action=?"
             params.append(decision_filter)
         total, reviewed = self.conn.execute("SELECT count(*),count(r.seq) " + query, params).fetchone()
-        rows = self.conn.execute("SELECT i.item_id,i.payload,r.decision " + query +
-                                 " ORDER BY " + order + " LIMIT ? OFFSET ?", (*params, limit, offset))
-        items = [{**_item(r), "machine_prelabel": machine_prelabels.hint(labels.get(r["item_id"]))} for r in rows]
+        grouped = decision_filter == "candidate_pending"
+        sql = "SELECT i.item_id,i.payload,r.decision " + query
+        if not grouped:
+            sql += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+        items = [_item(row) for row in self.conn.execute(sql, params)]
         for item in items:
             if item["item_id"] in overrides:
                 item["candidate_decision"] = overrides[item["item_id"]]
+        problem_count = group_sizes = None
+        if grouped:
+            items, problem_count, group_sizes = _problem_page(items, offset, limit)
+        for item in items:
+            item["machine_prelabel"] = machine_prelabels.hint(labels.get(item["item_id"]))
         sheets = self.conn.execute("""SELECT sheet_id,file_id,filename,sheet_no,sheet_title FROM page_findings
                                     WHERE run_id=? ORDER BY sheet_order,sheet_id""", (self.run_id,))
         available = self.metadata.get("coverage_available", bool(self.key))
         return dict(**self.scope, available=available, items=items, total=total, machine_summary=machine_summary,
+                    problem_count=problem_count, group_sizes=group_sizes,
                     reviewed_count=reviewed, limit=limit, offset=offset, sheets=[dict(r) for r in sheets],
                     candidate_summary=candidate_summary, summary=self.metadata.get("physical_coverage_summary"))
 

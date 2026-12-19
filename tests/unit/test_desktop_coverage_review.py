@@ -52,17 +52,17 @@ def _supported_project(root, run="one", sha="source"):
     item.update(electrical_union_eligible=False, in_audit_scope=True,
                 pin_binding=dict(local_number="1", insert_handle="I", point=[5, 10]),
                 native_evidence=dict(wire_id="w", pairs=[]),
-                label_ranking=dict(subject="peer", status="single_reference", size=1,
+                label_ranking=dict(subject="peer", status="verified_reference", distance=1, height=1,
                                    native="QD1", native_handle="L", model="text"),
-                lead_trace=dict(status="verified", scope="internal_lead", electrical_union_eligible=False,
+                lead_trace=dict(status="verified", scope="internal_lead", electrical_union_eligible=False, arrival_side=1,
                                 path=[dict(handle="W", segment=[5, 10, 8, 10])], wire_handles=["W"],
                                 peer=dict(port_id="peer", category="端子", identity="QD1", label_handle="L",
                                           insert_handle="J", point=[8, 10])),
-                candidate_decision=dict(status="supported", version="physical-contact-v1",
+                candidate_decision=dict(status="supported", version="physical-contact-v2",
                                         electrical_union_eligible=False, human_confirmed=False,
                                         training_eligible=False, reason="awaiting_audit", scope="internal_lead",
                                         lead=dict(status="agrees", size=2, version="one", margin=2, top_id="peer"),
-                                        text="single"))
+                                        text="verified"))
     return project
 
 
@@ -79,8 +79,8 @@ def test_queue_counts_and_human_overrides_are_reversible_without_model_labels(tm
     assert [x["item_id"] for x in page()["items"]] == ["q"]
     counts = page()["candidate_summary"]
     assert store.load_project_summary("P", "one")["candidate_summary"] == counts
-    assert [counts[n] for n in ("total", "pending", "automatic", "human", "lead_expert", "text_expert")] == [
-        2, 1, 1, 0, 1, 0]
+    assert [counts[n] for n in ("total", "pending", "automatic", "human")] == [2, 1, 1, 0]
+    assert counts["network"] == {"intervened": 1, "solved": 1, "manual": 0}
     auto, = page("automatic")["items"]
     assert not auto["decision"] and auto["candidate_decision"]["status"] == "automatic"
     assert not store.coverage_request("P", "one", "export-coverage-learning")["samples"]
@@ -328,3 +328,28 @@ def test_physical_coverage_overlay_uses_actual_contact_and_rejects_other_sheet(t
         render_project_preview(**kwargs, sheet_id="T", issue_id="coverage:p")
     store.replace_preview_geometries("one", [])
     assert render_project_preview(**kwargs, issue_id="coverage:p")["geometry_missing"]
+
+
+def test_problems_span_sheets_and_pagination_but_never_share_reviews(tmp_path):
+    store = DesktopStateStore(tmp_path / "state.db")
+    project = _project(tmp_path)
+    for item in project["coverage"][::2]:
+        item.update(definition="switch", pin_binding={"local_number": "1"})
+    port = project["coverage"][0]
+    other = project["coverage"][2]
+    other["sheet_id"] = "T"
+    for name, reason, lead in [("x", "conflicting_pairs", {}), ("y", "missing_record", {"suggestion": "N1"})]:
+        project["coverage"].append(dict(port, port_id=name, candidate_decision={
+            "version": "physical-contact-v2", "reason": reason, "lead": lead, "status": "review"}))
+    store.commit_session_snapshot("one", [project])
+
+    def page(n):
+        return store.coverage_request("P", "one", "load-result-coverage",
+                                      decision_filter="candidate_pending", limit=1, offset=n)
+
+    assert page(0)["items"][0]["item_id"] == "x"
+    assert page(1)["items"][0]["item_id"] == "y"
+    assert page(2)["problem_count"] == 3 and page(2)["group_sizes"] == [2]
+    store.coverage_request("P", "one", "set-coverage-decision", item_id="p", action="reject")
+    row, = page(2)["items"]
+    assert row["item_id"] == "q" and row["decision"] is None

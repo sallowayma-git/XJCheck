@@ -19,9 +19,7 @@ test("local support, ranked comparisons, and the committed queue remain separate
   const partial = apply(start("a"), ranked("a"), { event: "project_artifacts_ready", project_dir: "a" })
   const interim = describeFlow(partial, true, null)
   assert.equal(interim.queue, null)
-  assert.equal(interim.rank.text, "已排序 212 组")
-  assert.equal(interim.rank.lead, "已比较 49 项")
-  assert.equal(interim.rank.local, "局部吻合 44 / 72 项")
+  assert.equal(interim.rank.local, "网络介入 49 项")
   assert.ok(!interim.auditDone && !interim.complete && interim.progress < 100)
   const checking = advanceFlow(partial, { event: "audit_finished", project_dir: "a", issue_count: 1 })
   assert.equal(describeFlow(checking, true, null).queue, null)
@@ -56,7 +54,7 @@ test("multiple projects with the same name accumulate by root and run, including
   }
   const view = describeFlow(flow, false, null)
   assert.deepEqual([view.sheets, view.processed, view.cached, view.failed, view.pairs, view.issues], [10, 10, 4, 0, 902, 54])
-  assert.equal(view.rank.local, "局部吻合 45 / 78 项")
+  assert.equal(view.rank.local, "网络介入 51 项")
   assert.deepEqual(view.queue, { total: 78, automatic: 44, pending: 32, human: 2, auditConflicts: 1, humanConflicts: 0 })
   assert.equal(advanceFlow(flow, ranked("a")), flow)
 })
@@ -119,18 +117,11 @@ test("interrupted, incomplete, and missing model results never announce a clean 
   assert.equal(failed.cards.at(-1).detail, "未生成分流结果")
 })
 
-test("a single peer does not require lead scoring, and expert outages are independent", () => {
-  const view = (lead_checks, status = "complete") =>
-    describeFlow(apply(ranked("a", { ...local, status, lead_checks }), finish(a)), false, null).rank
-  const only = { lead_version: null, candidates: 1, ranked: 0, supported: 1 }
-  assert.equal(view(only).lead, "无多选比较")
-  assert.equal(view(only).partial, false)
-  const absent = view({ ...only, supported: 0, reasons: { lead_unavailable: 1 } })
-  assert.match(absent.lead, /模型不可用/)
-  assert.equal(absent.text, "已排序 212 组")
-  assert.equal(absent.finished, false)
-  assert.equal(view(local.lead_checks, "unavailable").text, "模型不可用")
-  assert.equal(view(local.lead_checks, "unavailable").lead, "已比较 49 项")
-  assert.equal(view({ candidates: 10, supported: 6 }).lead, "未提供次数")
-  assert.equal(view({ candidates: 0, supported: 0 }).lead, "无候选端口")
+test("only completed projects with consistent outcomes can report solved cases", () => {
+  const network = { intervened: 49, solved: 14, manual: 35 }
+  const project = { ...a, candidate_summary: { ...a.candidate_summary, network } }
+  const done = describeFlow(apply(ranked("a"), finish(project)), false, null)
+  assert.equal(done.rank.local, "网络介入 49 项 · 解决 14 项 · 留给人工 35 项")
+  const zero = { lead_checks: { candidates: 1, ranked: 0 } }
+  assert.equal(describeFlow(apply(ranked("a", zero), finish(a)), false, null).rank.local, "网络介入 0 项")
 })

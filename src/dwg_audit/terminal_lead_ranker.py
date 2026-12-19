@@ -2,8 +2,8 @@
 
 The scorer sees the departure point, a *unit* direction and the shapes of
 nearby terminal groups. The length of the lead, actual wire contacts, text,
-handles and native route membership are withheld. A prediction can challenge
-a traced path but can never supply the path or a missing terminal identity.
+handles and native route membership are withheld. Only unresolved leads are scored.
+A suggestion cannot establish electrical continuity.
 """
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ class LeadLayout:
     """Only physical geometry is indexed. No contact or target fields are read."""
 
     def __init__(self, ports):
+        self.names = {}
         self.pages = defaultdict(list)
         self.owners = defaultdict(list)
         for p in ports:
@@ -71,6 +72,7 @@ class LeadLayout:
                 continue
             marker = Marker(p.record_id, p.insert_handle, point, axis, math.hypot(*vector))
             scope = p.file_id, p.sheet_id
+            self.names[scope, marker.port_id] = getattr(p, "endpoint_identity", None)
             self.pages[scope].append(marker)
             self.owners[scope, marker.owner].append(marker)
         self.scales = {k: median(m.length for m in markers) for k, markers in self.pages.items()}
@@ -117,8 +119,9 @@ def bundled_model():
     return decode_model(MODEL, SHA256)
 
 
-def compare_lead(model, field, expected_id):
-    if not field or field.ids.count(expected_id) != 1 or len(set(field.ids)) != len(field.ids):
+def compare_lead(model, field, expected_id=None):
+    if (not field or (expected_id is not None and field.ids.count(expected_id) != 1)
+            or len(set(field.ids)) != len(field.ids)):
         return dict(status="outside_field")
     if len(field.ids) == 1:
         return dict(status="single", size=1)
@@ -128,6 +131,8 @@ def compare_lead(model, field, expected_id):
     top, runner = sorted(range(len(scores)), key=lambda i: -scores[i])[:2]
     margin = scores[top] - scores[runner]
     status = "uncertain" if margin < MIN_MARGIN else "agrees" if field.ids[top] == expected_id else "different"
+    if expected_id is None and status != "uncertain":
+        status = "suggested"
     result = dict(status=status, version=model["version"], size=len(scores), margin=round(margin, 5))
     if status != "uncertain":
         result["top_id"] = field.ids[top]

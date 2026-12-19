@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { rankingSubject, summarizeRanking, updateRanking } from "../src/lib/terminalRanker.ts"
+import { networkOutcome, rankingSubject, summarizeRanking, updateRanking } from "../src/lib/terminalRanker.ts"
 import { candidateViews, coverageFilter, defaultReviewQuery, initialCoverageQuery, itemName } from "../src/lib/coverage.ts"
 
 const summary = { version: "M", status: "complete", ranked: 600, different: 1,
@@ -27,9 +27,8 @@ test("the review opens on real exceptions and leaves other observations accessib
 test("lead check progress never converts local support into a project audit conclusion", () => {
   const both = finish({}, "one", { ...summary, lead_checks: { candidates: 62, supported: 54, lead_version: "TLP" } })
   const flow = summarizeRanking(both, false, true)
-  assert.equal(flow.state, "端口核对 62 项")
-  assert.equal(flow.detail, "局部证据吻合 54 项 · 文字排序 600 组")
-  assert.equal(flow.versions, "M / TLP")
+  assert.equal(flow.state, "统计不完整")
+  assert.equal(networkOutcome([undefined]), undefined)
 })
 
 test("a verified path displays the peer but never invents a local equipment number", () => {
@@ -50,22 +49,17 @@ test("the advisory node never counts a completed audit as a completed network ru
   assert.equal(summarizeRanking({}, false, true).state, "未收到结果")
   const flow = updateRanking({}, { event: "ranker_started", project_id: "one" })
   assert.equal(summarizeRanking(flow, true, false).active, true)
-  assert.equal(summarizeRanking(flow, false, false).state, "排序中断")
+  assert.equal(summarizeRanking(flow, false, false).state, "核对中断")
   assert.equal(summarizeRanking(flow, false, false).finished, false)
 })
 
-test("real model events replace duplicate project summaries and account for misses and unavailable runs", () => {
-  const a = finish({}, "one")
-  const both = finish(finish(a, "one"), "two")
-  const actual = summarizeRanking(both, false, true)
-  assert.equal(actual.state, "已排序 1200 组")
-  assert.equal(actual.detail, "分歧 2 · 未定位 4 · 127 ms")
-  assert.equal(actual.versions, "M")
-  assert.equal(summarizeRanking(a, false, true).state, "已排序 600 组")
-  const skipped = finish(both, "one", { status: "unavailable", ranked: 0, different: 0, elapsed_ms: 0 })
-  assert.equal(summarizeRanking(skipped, false, true).state, "部分完成")
-  assert.equal(summarizeRanking(skipped, false, true).finished, false)
-  assert.equal(summarizeRanking(finish({}, "one", { ...summary, ranked: 0, status: "no_candidates" }), false, true).state, "无可排序组")
+test("network counts replace duplicates and never use text ranking totals", () => {
+  const result = { ...summary, lead_checks: { ranked: 7 } }
+  const flow = finish(finish(finish({}, "one", result), "one", result), "two", result)
+  assert.equal(summarizeRanking(flow, false, true).state, "网络介入 14 项")
+  const network = { intervened: 7, solved: 2, manual: 5 }
+  assert.equal(networkOutcome([network, network]), "网络介入 14 项 · 解决 4 项 · 留给人工 10 项")
+  assert.equal(networkOutcome([network, { ...network, solved: 0 }]), undefined)
 })
 
 test("contact role and neural comparison filters select the right kind without retaining stale status", () => {

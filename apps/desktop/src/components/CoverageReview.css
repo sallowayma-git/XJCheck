@@ -141,3 +141,14 @@
   .cov-main { display: block; }
   .cov-queue { max-height: 260px; }
 }
+
+.cov-problem > summary {
+  cursor: pointer;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+.cov-problem[open] > summary { background: var(--accent-warm-soft); }
+.cov-problem > summary span { display: block; margin-top: 4px; font-weight: 400; color: var(--text-secondary); }
