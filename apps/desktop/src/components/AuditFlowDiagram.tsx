@@ -149,17 +149,17 @@ export function AuditFlowDiagram({ flow, inputName, projects, onOpen }: Props) {
             <div className="flow-outcome">
               <strong>候选端口{queue && ` · ${queue.total} 项`}</strong>
               {single && queue && <OpenButton row={single} coverage onOpen={onOpen}>
-                {queue.pending ? "查看待复核" : "识别覆盖"}
+                {queue.pending ? "查看问题" : "识别覆盖"}
               </OpenButton>}
             </div>
             {queue ? (
               <>
                 <dl className="flow-counts">
                   <div><dt>自动核实</dt><dd>{queue.automatic}</dd></div>
-                  <div data-pending={queue.pending > 0}><dt>待复核</dt><dd>{queue.pending}</dd></div>
+                  <div data-pending={queue.pending > 0}><dt>需要判断的问题</dt><dd>{queue.problems}</dd></div>
                   <div><dt>人工已处理</dt><dd>{queue.human}</dd></div>
                 </dl>
-                {queueNotes && <span className="flow-reason">待复核中有 {queueNotes}</span>}
+                {queueNotes && <span className="flow-reason">{queueNotes}</span>}
               </>
             ) : <span>{pending}</span>}
           </div>
@@ -179,7 +179,7 @@ export function AuditFlowDiagram({ flow, inputName, projects, onOpen }: Props) {
                 <span title={row.project.project_name}>{row.project.project_name}</span>
                 <span>文字归类率 {row.coverage}</span>
                 <OpenButton row={row} coverage onOpen={onOpen}>
-                  {row.project.candidate_summary ? `待复核 ${row.project.candidate_summary.pending}` : "识别覆盖"}
+                  {row.project.candidate_summary ? `需要判断 ${row.project.candidate_summary.problems ?? row.project.candidate_summary.pending} 个问题` : "识别覆盖"}
                 </OpenButton>
                 <OpenButton row={row} onOpen={onOpen}>接线告警 {row.project.issue_count}</OpenButton>
               </div>

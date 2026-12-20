@@ -11,12 +11,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from dwg_audit.desktop import machine_prelabels
+from dwg_audit.domain.coverage_queue import DIAGNOSTICS, explain, route
+from dwg_audit.domain.issue_layers import USER_VISIBLE_RULE_IDS
 from dwg_audit.prelabel_schema import observed_item
 
 
 ACTIONS = ("confirm", "reject", "correct", "duplicate", "uncertain")
 CONTACTS = ("confirmed", "rejected", "uncertain")
-CANDIDATE_FILTERS = ("candidate_pending", "candidate_automatic", "candidate_human", "candidate_all")
+CANDIDATE_FILTERS = ("candidate_pending", "candidate_automatic", "candidate_human", "candidate_all",
+                     "candidate_attached", "candidate_diagnostic", "candidate_excluded",
+                     *("candidate_diag_" + key for key in DIAGNOSTICS))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS coverage_items (
@@ -231,6 +235,11 @@ class CoverageReview:
                                  " AND i.kind='port' AND i.status='candidate'", self.params)
         states, reasons, counts, overrides = {}, Counter(), Counter(), {}
         problems = set()
+        visible = {r["issue_id"] for r in self.conn.execute(
+            "SELECT issue_id, rule_id FROM issue_summaries WHERE run_id=?", (self.run_id,))
+            if r["rule_id"] in USER_VISIBLE_RULE_IDS}
+        diagnostic = Counter()
+        attached = Counter()
         for row in rows:
             item = _item(row)
             key = item["item_id"]
@@ -241,41 +250,51 @@ class CoverageReview:
             handles = trace.get("wire_handles") or [h.get("wire_handle") for h in item.get("wire_contacts", ())]
             peer = (trace.get("peer") or (item.get("pin_binding") or {}).get("peer") or {}).get("port_id")
             conflicts = disputed.get(key, {})
-            if not choice and support.get("status") == "automatic":
-                conflicts = {ref["item_id"]: ref for h in handles for ref in blocked_wires.get((*scope, h), ())
-                             if ref["item_id"] != key}
-                conflicts.update((ref["item_id"], ref) for ref in blocked_ports.get((*scope, peer), ())
-                                 if ref["item_id"] != key)
+            if not choice:
+                conflicts.update((ref["item_id"], ref) for h in handles
+                                 for ref in blocked_wires.get((*scope, h), ()) if ref["item_id"] != key)
+                peers = {peer}
+                for part in ("geometry", "cad"):
+                    peers.update(end.get("port_id") for end in (trace.get(part) or {}).get("terminals", ()))
+                conflicts.update((ref["item_id"], ref) for target in peers
+                                 for ref in blocked_ports.get((*scope, target), ()) if ref["item_id"] != key)
+            category = None
             if conflicts:
-                overrides[key] = dict(support, status="review", reason="human_conflict",
-                                      conflicting_items=list(conflicts.values()))
-                reasons["human_conflict"] += 1
-                state = "pending"
+                support = dict(support, status="review", reason="human_conflict",
+                               conflicting_items=list(conflicts.values()))
+                state, category = "pending", "human_conflict"
             elif choice:
-                state = "pending" if choice["action"] == "uncertain" or choice.get("contact") == "uncertain" else "human"
-                if state == "pending":
-                    reasons["human_uncertain"] += 1
+                uncertain = choice["action"] == "uncertain" or choice.get("contact") == "uncertain"
+                state, category = ("pending", "human_uncertain") if uncertain else ("human", None)
             elif support.get("status") == "automatic":
                 state = "automatic"
                 counts["path"] += len(trace["path"]) > 1
                 counts["internal"] += support["scope"] == "internal_lead"
             else:
-                state = "pending"
-                reasons[support.get("reason", "trace_unavailable")] += 1
+                state, category = route(item, visible)
+            if state == "attached":
+                links = sorted(visible.intersection(support["issue_ids"]))
+                support = dict(support, issue_ids=links)
+                attached.update(links)
+            if state == "diagnostic":
+                diagnostic[category] += 1
+            if category:
+                reasons[category if category == "human_uncertain" else support.get("reason", "trace_unavailable")] += 1
+                overrides[key] = dict(support, queue=state, category=category, explanation=explain(item, category))
+                item["candidate_decision"] = overrides[key]
             if state == "pending":
-                if key in overrides:
-                    item["candidate_decision"] = overrides[key]
                 problems.add(_problem(item))
             if (support.get("lead") or {}).get("version"):
                 counts["intervened"] += 1
                 counts["solved"] += state == "automatic"
             states[key] = state
             counts[state] += 1
-        summary = {name: counts[name] for name in ("pending", "automatic", "human", "internal", "path")}
+        summary = {name: counts[name] for name in ("pending", "automatic", "human", "diagnostic", "attached", "excluded", "internal", "path")}
         network = dict(intervened=counts["intervened"], solved=counts["solved"],
                        manual=counts["intervened"] - counts["solved"])
         return states, overrides, dict(summary, total=len(states), problems=len(problems),
-                                       network=network, reasons=dict(reasons.most_common()))
+                                       network=network, reasons=dict(reasons.most_common()), by_issue=dict(attached),
+                                       diagnostics={k: diagnostic[k] for k in DIAGNOSTICS})
 
     def candidate_summary(self):
         return self._candidates()[2]
@@ -298,7 +317,14 @@ class CoverageReview:
             params.append(search.strip())
         if decision_filter in CANDIDATE_FILTERS:
             state = decision_filter.removeprefix("candidate_")
-            keys = [key for key, value in states.items() if state in (value, "all")]
+            if state.startswith("diag_"):
+                category = state.removeprefix("diag_")
+                keys = [k for k, d in overrides.items() if d.get("category") == category]
+            elif state == "attached" and search and search.strip() in candidate_summary["by_issue"]:
+                keys = [k for k, d in overrides.items() if d.get("queue") == "attached"
+                        and search.strip() in d["issue_ids"]]
+            else:
+                keys = [key for key, value in states.items() if state in (value, "all")]
             query += " AND i.item_id IN (SELECT value FROM json_each(?))"
             params.append(_json(keys))
             order = ("json_extract(i.payload, '$.candidate_decision.reason'),i.sheet_id,"
@@ -388,9 +414,14 @@ class CoverageReview:
         wires, ports = ([item], observed) if item["kind"] == "wire" else (observed, [item])
         binding = item.get("pin_binding") or {}
         trace = item.get("lead_trace") or {}
+        highlights = []
+        for side in ("geometry", "cad"):
+            for endpoint in (trace.get(side) or {}).get("terminals", ()):
+                if endpoint.get("point"):
+                    points = [*points, endpoint["point"]]
+                    highlights.append(dict(side=side, point=endpoint["point"]))
         if trace.get("comparison"):
             drawn = trace["geometry"]
-            points = [*points, *(p["point"] for p in drawn["terminals"] + trace["cad"]["terminals"])]
             if trace.get("status") == "review" and len(wires) == 1:
                 # Only highlight real traversed segments. A declared target
                 # outside this walk affects framing, never the drawn path.
@@ -428,7 +459,7 @@ class CoverageReview:
                 points.extend(p for w in branches for p in w["coordinates"])
         xs, ys = zip(*points)
         return {"sheet_id": item["sheet_id"], "bbox": (min(xs), min(ys), max(xs), max(ys)),
-                "coverage": {"ports": ports, "wires": wires, "selected": item_id}}
+                "coverage": {"ports": ports, "wires": wires, "selected": item_id, "highlights": highlights}}
 
     def export(self):
         from dwg_audit.domain.coverage_learning import build_learning_export

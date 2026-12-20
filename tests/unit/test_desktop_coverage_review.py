@@ -68,7 +68,10 @@ def _supported_project(root, run="one", sha="source"):
 
 def test_queue_counts_and_human_overrides_are_reversible_without_model_labels(tmp_path):
     store = DesktopStateStore(tmp_path / "state.db")
-    store.commit_session_snapshot("one", [_supported_project(tmp_path)])
+    project = _supported_project(tmp_path)
+    project["coverage"][2]["candidate_decision"] = dict(
+        version="physical-contact-v3", status="review", reason="conflicting_pairs")
+    store.commit_session_snapshot("one", [project])
 
     def page(which="pending", run="one"):
         return store.coverage_request("P", run, "load-result-coverage", decision_filter="candidate_" + which)
@@ -152,8 +155,10 @@ def test_human_conflicts_use_the_chosen_wire_and_distinguish_object_from_contact
 def test_old_snapshot_does_not_assume_candidates_are_resolved(tmp_path):
     store = DesktopStateStore(tmp_path / "state.db")
     store.commit_session_snapshot("one", [_project(tmp_path)])
-    page = store.coverage_request("P", "one", "load-result-coverage", decision_filter="candidate_pending")
+    page = store.coverage_request("P", "one", "load-result-coverage", decision_filter="candidate_diagnostic")
     assert page["total"] == 2 and page["candidate_summary"]["automatic"] == 0
+    assert page["candidate_summary"]["diagnostics"]["unknown"] == 2
+    assert page["candidate_summary"]["pending"] == 0
     assert all(x["candidate_decision"]["reason"] == "trace_unavailable" for x in page["items"])
 
 
@@ -334,12 +339,14 @@ def test_problems_span_sheets_and_pagination_but_never_share_reviews(tmp_path):
     store = DesktopStateStore(tmp_path / "state.db")
     project = _project(tmp_path)
     for item in project["coverage"][::2]:
-        item.update(definition="switch", pin_binding={"local_number": "1"})
+        item.update(definition="switch", pin_binding={"local_number": "1"},
+                    candidate_decision={"version": "physical-contact-v3", "status": "review",
+                                        "reason": "undeclared_branch"})
     port = project["coverage"][0]
     other = project["coverage"][2]
     other["sheet_id"] = "T"
-    for name, reason, lead in [("x", "conflicting_pairs", {}), ("y", "missing_record", {"suggestion": "N1"})]:
-        project["coverage"].append(dict(port, port_id=name, candidate_decision={
+    for name, reason, lead in [("x", "conflicting_pairs", {}), ("y", "route_reference_mismatch", {})]:
+        project["coverage"].append(dict(port, port_id=name, wire_contacts=[{"wire_handle": name}], candidate_decision={
             "version": "physical-contact-v3", "reason": reason, "lead": lead, "status": "review"}))
     store.commit_session_snapshot("one", [project])
 

@@ -557,6 +557,15 @@ def _build_svg(
             for x, y in port["coordinates"]:
                 svg_lines.append(f'<circle data-port="{html.escape(port["item_id"])}" cx="{sx(x)}" cy="{sy(y)}" '
                                  f'r="{radius}" stroke="#bd341d" stroke-width="2"/>')
+        for destination in coverage.get("highlights", ()):
+            x, y = destination["point"]
+            side = destination["side"]
+            if side == "geometry":
+                svg_lines.append(f'<circle data-side="geometry" cx="{sx(x)}" cy="{sy(y)}" r="8" '
+                                 'stroke="#007b86" stroke-width="3"/>')
+            else:
+                svg_lines.append(f'<rect data-side="cad" x="{sx(x)-12}" y="{sy(y)-12}" width="24" height="24" '
+                                 'stroke="#b65313" stroke-width="2.5"/>')
         svg_lines.append("</g>")
     if focus_boxes_svg:
         svg_lines.extend(_focus_box_markup(focus_boxes_svg, sx, sy, issue_row))

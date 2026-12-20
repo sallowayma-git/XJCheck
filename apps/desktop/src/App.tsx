@@ -215,7 +215,7 @@ function App() {
   const screenIntentGenerationRef = useRef(createRequestGeneration())
   const [uiScale, setUiScale] = useState<number>(loadUiScale)
   const [previewMode, setPreviewMode] = useState<PreviewMode>(loadPreviewMode)
-  const [coverageOpen, setCoverageOpen] = useState(false)
+  const [coverageOpen, setCoverageOpen] = useState<boolean | string>(false)
   const [settings, setSettings] = useState<DesktopSettings>(loadSettings)
   const [settingsSnapshot, setSettingsSnapshot] = useState<DesktopSettings | null>(null)
   const [settingsSaving, setSettingsSaving] = useState(false)
@@ -1683,6 +1683,7 @@ function App() {
           <section className="result-layout">
             {coverageOpen && result && (
               <CoverageReview
+                issueId={typeof coverageOpen === "string" ? coverageOpen : undefined}
                 key={result.run.run_id}
                 projectId={result.run.project_id}
                 runId={result.run.run_id}
@@ -1895,7 +1896,7 @@ function App() {
                     ? `候选端口 ${resultSummary.candidate_summary.total} 个，自动核实 ${resultSummary.candidate_summary.automatic} 个，人工已处理 ${resultSummary.candidate_summary.human} 个`
                     : "查看端口和导线的识别情况"}
                 >
-                  识别覆盖{!!resultSummary?.candidate_summary?.total && ` · 待核 ${resultSummary.candidate_summary.pending}`}
+                  识别覆盖{!!resultSummary?.candidate_summary?.total && ` · 需要判断 ${resultSummary.candidate_summary.problems ?? resultSummary.candidate_summary.pending} 个问题`}
                 </button>
                 <button
                   type="button"
@@ -2139,6 +2140,8 @@ function App() {
                 <IssueInspector
                   key={selectedIssue.issue_id}
                   issue={selectedIssue}
+                  linkedCount={resultSummary?.candidate_summary?.by_issue?.[selectedIssue.issue_id] ?? 0}
+                  onOpenLinked={() => setCoverageOpen(selectedIssue.issue_id)}
                   handlingClass={resolveHandlingClass(selectedIssue)}
                   projectId={result?.run.project_id ?? selectedProjectId}
                   runId={result?.run.run_id ?? null}
@@ -2411,7 +2414,7 @@ function formatSidecarLog(event: SidecarEvent): string {
     case "project_stored": {
       const counts = event.candidate_summary
       return `[${stamp}] 结果已保存 · ${event.project_name} · 接线告警 ${event.issue_count} 条`
-        + (counts ? ` · 自动核实 ${counts.automatic} · 待复核 ${counts.pending} · 人工已处理 ${counts.human}` : "")
+        + (counts ? ` · 自动核实 ${counts.automatic} · 需要判断 ${counts.problems ?? counts.pending} 个问题 · 人工已处理 ${counts.human}` : "")
     }
     case "run_finished":
       return `[${stamp}] 校验结束 · 共 ${event.project_count} 个项目`
@@ -2625,7 +2628,7 @@ function describeProcessStatus(state: ProcessState, display: FlowDisplay): strin
   if (state.failureMessage) return "本次校验失败，上一份成功结果仍可用。"
   if (display.complete) {
     const parts = [`${display.projects.length} 个项目`, `接线告警 ${display.issues} 条`]
-    if (display.queue) parts.push(`端口待复核 ${display.queue.pending} 项`)
+    if (display.queue) parts.push(`端口需要判断 ${display.queue.problems} 个问题`)
     return parts.join(" · ")
   }
   if (!display.running) return "选择项目文件夹后开始校验"

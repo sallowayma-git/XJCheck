@@ -124,7 +124,7 @@ test("drawn pins without a number show their location and a focused question", (
 
 test("model suggestions require an unanswered single segment in a current run", () => {
   const item = leadItem(undefined, [], [], "missing_record")
-  assert.deepEqual(leadGuidance(item), [{ label: "模型建议", text: "WRONG" }])
+  assert.deepEqual(leadGuidance(item), [{ label: "模型建议，未经记录验证", text: "WRONG" }])
   item.candidate_decision.status = "automatic"
   assert.deepEqual(leadGuidance(item), [])
   item.candidate_decision.status = "review"
