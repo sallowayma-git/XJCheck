@@ -102,7 +102,7 @@ function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; ope
       <div>尚缺依据 · {reasonName(result.reason)}</div>}
     <Destinations item={item} />
     {!!(trace?.geometry?.terminals?.length || trace?.cad?.terminals?.length) &&
-      <small className="cov-key"><b>○ 图面</b>　<b>□ 原生记录</b>　红圈为本端</small>}
+      <small className="cov-key"><b>○ {result?.reason === "model_conflict" ? "模型候选" : "图面"}</b>　<b>□ 原生记录</b>　红圈为本端</small>}
     {result?.conflicting_items?.map(other => <div key={other.item_id}>
       <button className="ghost-button" disabled={locked} onClick={() => openRelated(other.kind, other.item_id)}>
         查看{other.kind === "wire" ? "线段" : "端口"} {other.handle} · {decisionText(other)}
@@ -493,7 +493,7 @@ export function CoverageReview(props: Props) {
     setNotice("")
     try {
       const result = await desktopApi.exportCoverageLearning({ projectId, runId })
-      if (result) setNotice(`已导出项目知识 ${result.counts.knowledge} 条、样本 ${result.counts.samples} 条、排序样本 ${result.counts.ranking_groups} 组 · 冲突 ${result.counts.conflicts} 处 · ${result.path}`)
+      if (result) setNotice(`已导出判断历史 ${result.counts.judgments ?? 0} 条、项目知识 ${result.counts.knowledge} 条、样本 ${result.counts.samples} 条、排序样本 ${result.counts.ranking_groups} 组 · 冲突 ${result.counts.conflicts} 处 · ${result.path}`)
     } catch (e) {
       setNotice("导出失败 · " + String(e))
     } finally {

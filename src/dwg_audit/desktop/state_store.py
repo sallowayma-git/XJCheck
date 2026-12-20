@@ -924,6 +924,8 @@ class DesktopStateStore:
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(coverage_review.SCHEMA)
+            if not any(row[1] == "replay" for row in conn.execute("PRAGMA table_info(coverage_items)")):
+                conn.execute("ALTER TABLE coverage_items ADD COLUMN replay TEXT")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS recent_projects (
