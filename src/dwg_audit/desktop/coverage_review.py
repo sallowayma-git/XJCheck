@@ -26,7 +26,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS coverage_items (
     run_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL, sheet_id TEXT NOT NULL,
     kind TEXT NOT NULL, status TEXT NOT NULL, source_sha256 TEXT, evidence_hash TEXT NOT NULL,
-    payload TEXT NOT NULL, PRIMARY KEY (run_id, item_id)
+    payload TEXT NOT NULL, replay TEXT, PRIMARY KEY (run_id, item_id)
 );
 CREATE INDEX IF NOT EXISTS coverage_sheet ON coverage_items(run_id, sheet_id, kind);
 CREATE TABLE IF NOT EXISTS coverage_reviews (
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS coverage_reviews (
     evidence TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS coverage_history ON coverage_reviews(project_key, evidence_hash, seq);
+CREATE INDEX IF NOT EXISTS coverage_latest_item ON coverage_reviews(project_key, json_extract(evidence,'$.item_id'), seq);
 """
 
 
@@ -76,7 +77,11 @@ def replace_inventory(conn, project):
             yield (run["run_id"], item[f"{kind}_id"], item["file_id"], item["sheet_id"],
                    kind, item["coverage_status"], source, fingerprint, payload)
 
-    conn.executemany("INSERT INTO coverage_items VALUES (?,?,?,?,?,?,?,?,?)", records())
+    conn.executemany("""INSERT INTO coverage_items
+        (run_id,item_id,file_id,sheet_id,kind,status,source_sha256,evidence_hash,payload)
+        VALUES (?,?,?,?,?,?,?,?,?)""", records())
+    if project.get("project_root") or run.get("input_root"):
+        _replay(conn, run["run_id"], project_key(project))
 
 
 # A changed alternative invalidates a correction too. Never fall back to an older
@@ -85,11 +90,13 @@ _CURRENT = """
 FROM coverage_items i
 LEFT JOIN coverage_reviews r ON r.seq=(
     SELECT seq FROM coverage_reviews
-    WHERE project_key=? AND evidence_hash=i.evidence_hash ORDER BY seq DESC LIMIT 1
-) AND r.action!='undo' AND (r.alternative_id IS NULL OR EXISTS(
-    SELECT 1 FROM coverage_items a WHERE a.run_id=i.run_id AND a.item_id=r.alternative_id
-    AND a.evidence_hash=r.alternative_hash
-))
+    WHERE project_key=? AND json_extract(evidence,'$.item_id')=i.item_id ORDER BY seq DESC LIMIT 1
+) AND r.action!='undo' AND CASE WHEN r.seq=json_extract(i.replay,'$.seq')
+    THEN json_array_length(i.replay,'$.changes')=0
+    ELSE r.evidence_hash=i.evidence_hash AND (r.alternative_id IS NULL OR EXISTS(
+        SELECT 1 FROM coverage_items a WHERE a.run_id=i.run_id AND a.item_id=r.alternative_id
+        AND a.evidence_hash=r.alternative_hash
+    )) END
 WHERE i.run_id=?
 """
 
@@ -122,6 +129,72 @@ def _option(distance, item):
                 kind=item["kind"], distance=round(distance, 4))
 
 
+def _snapshot(data, targets):
+    """Evidence as presented, separately from the observation used for supervised features."""
+    trace = data.get("lead_trace") or {}
+    decision = data.get("candidate_decision") or {}
+    drawing = trace.get("geometry") or {}
+    record = trace.get("cad") or {}
+    handles = set(drawing.get("wire_handles", ())) | set(record.get("wire_handles", ()))
+    handles.update(trace.get("wire_handles", ()))
+    handles.update(h.get("wire_handle") for h in data.get("wire_contacts", ()))
+    geometry = [{"item_id": t["item_id"], "handle": t.get("handle"), "coordinates": t["coordinates"]}
+                for _, _, t in targets if t.get("handle") in handles]
+    return {
+        "local_geometry": {"coordinates": data["coordinates"], "wires": geometry,
+                           "path": trace.get("path"), "gap": trace.get("gap"), "ray": trace.get("ray")},
+        "candidates": [_option(d, t) for d, _, t in targets[:8]],
+        "drawing": drawing, "record": record, "peer": trace.get("peer"),
+        "comparison": trace.get("comparison"),
+        "references": trace.get("open_references", []),
+        "audit": {"reason": decision.get("reason"), "issue_ids": decision.get("issue_ids", [])},
+        "network": decision.get("lead"), "native": data.get("native_evidence"),
+        "pin_binding": data.get("pin_binding"),
+    }
+
+
+def _changes(old, new):
+    fields = {"local_geometry": "局部几何", "candidates": "附近候选", "drawing": "图面去向",
+              "record": "原生记录", "peer": "对端", "references": "跨页引用", "audit": "审计依据",
+              "native": "原生针脚", "pin_binding": "针脚归属", "comparison": "图面与记录的关系"}
+    changes = [name for key, name in fields.items() if old.get(key) != new.get(key)]
+    # A score or model version change alone is not a new destination.
+    if any((old.get("network") or {}).get(k) != (new.get("network") or {}).get(k)
+           for k in ("top_id", "suggestion", "status")):
+        changes.append("模型判断")
+    return changes
+
+
+def _replay(conn, run_id, key):
+    """Recompute only previously reviewed objects, after all their neighbours are present."""
+    latest = conn.execute("""SELECT r.seq,r.evidence,r.alternative_id,i.item_id,i.payload,i.source_sha256
+        FROM coverage_reviews r JOIN coverage_items i
+        ON i.run_id=? AND i.item_id=json_extract(r.evidence,'$.item_id')
+        WHERE r.project_key=? AND r.action!='undo' AND r.seq=(
+            SELECT MAX(seq) FROM coverage_reviews WHERE project_key=r.project_key
+            AND json_extract(evidence,'$.item_id')=i.item_id)""", (run_id, key))
+    for seq, evidence, target_id, item_id, payload, source in latest.fetchall():
+        prior = json.loads(evidence)
+        if not prior.get("snapshot"):
+            continue
+        current = json.loads(payload)
+        targets = _targets(conn, run_id, current)
+        changes = _changes(prior["snapshot"], _snapshot(current, targets))
+        if prior["item"] != observed_item(current) and not changes:
+            changes.append("端口或引线观测")
+        if target_id:
+            target = next((t for _, k, t in targets if k == target_id), None)
+            previous = prior["alternative"] or next((t for t in prior["alternatives"] if t["item_id"] == target_id), None)
+            if target is None or target != previous:
+                changes.append("所选接线对象")
+        if not source or not prior.get("source_sha256"):
+            changes.append("图纸指纹缺失")
+        elif prior["source_sha256"] != source and not prior.get("main_question") and not changes:
+            changes.append("来源图纸")
+        conn.execute("UPDATE coverage_items SET replay=? WHERE run_id=? AND item_id=?",
+                     (_json(dict(seq=seq, changes=changes)), run_id, item_id))
+
+
 def _observed_targets(item, targets):
     """Resolve recorded references across the complete sheet, before limiting UI choices."""
     if item["kind"] == "wire":
@@ -142,7 +215,7 @@ def _observed_targets(item, targets):
 
 _CONFLICTS = {
     "audit_conflict", "human_conflict", "conflicting_pairs", "conflicting_references", "open_references",
-    "route_reference_mismatch", "undeclared_branch",
+    "route_reference_mismatch", "undeclared_branch", "human_uncertain", "evidence_changed", "model_conflict",
     "competing_wire_records", "competing_peer_markers", "record_wires_disconnected", "junction_unproven",
 }
 
@@ -231,7 +304,7 @@ class CoverageReview:
                     ref = opinions[event_id]
                     if ref["item_id"] != key:
                         disputed[key][ref["item_id"]] = ref
-        rows = self.conn.execute("SELECT i.payload,r.decision " + _CURRENT +
+        rows = self.conn.execute("SELECT i.payload,i.replay,r.decision " + _CURRENT +
                                  " AND i.kind='port' AND i.status='candidate'", self.params)
         states, reasons, counts, overrides = {}, Counter(), Counter(), {}
         problems = set()
@@ -259,6 +332,7 @@ class CoverageReview:
                 conflicts.update((ref["item_id"], ref) for target in peers
                                  for ref in blocked_ports.get((*scope, target), ()) if ref["item_id"] != key)
             category = None
+            changes = json.loads(row["replay"])["changes"] if row["replay"] else []
             if conflicts:
                 support = dict(support, status="review", reason="human_conflict",
                                conflicting_items=list(conflicts.values()))
@@ -266,6 +340,11 @@ class CoverageReview:
             elif choice:
                 uncertain = choice["action"] == "uncertain" or choice.get("contact") == "uncertain"
                 state, category = ("pending", "human_uncertain") if uncertain else ("human", None)
+                if uncertain:
+                    support = dict(support, status="review", reason=category)
+            elif changes:
+                state, category = "pending", "evidence_changed"
+                support = dict(support, status="review", reason=category, changed=changes)
             elif support.get("status") == "automatic":
                 state = "automatic"
                 counts["path"] += len(trace["path"]) > 1
@@ -280,7 +359,10 @@ class CoverageReview:
                 diagnostic[category] += 1
             if category:
                 reasons[category if category == "human_uncertain" else support.get("reason", "trace_unavailable")] += 1
-                overrides[key] = dict(support, queue=state, category=category, explanation=explain(item, category))
+                description = explain(item, category)
+                if changes:
+                    description = "、".join(changes) + "已变化，原判断未沿用。" + description
+                overrides[key] = dict(support, queue=state, category=category, explanation=description)
                 item["candidate_decision"] = overrides[key]
             if state == "pending":
                 problems.add(_problem(item))
@@ -415,6 +497,11 @@ class CoverageReview:
         binding = item.get("pin_binding") or {}
         trace = item.get("lead_trace") or {}
         highlights = []
+        decision = item.get("candidate_decision") or {}
+        suggestion = (decision.get("lead") or {}).get("point")
+        if decision.get("reason") == "model_conflict" and suggestion:
+            points = [*points, suggestion]
+            highlights.append(dict(side="geometry", point=suggestion))
         for side in ("geometry", "cad"):
             for endpoint in (trace.get(side) or {}).get("terminals", ()):
                 if endpoint.get("point"):
@@ -464,7 +551,12 @@ class CoverageReview:
     def export(self):
         from dwg_audit.domain.coverage_learning import build_learning_export
 
-        return build_learning_export(self._events())
+        # Historical decisions remain inspectable, including changes and
+        # withdrawals. Only _events() contributes training samples.
+        rows = self.conn.execute("""SELECT decision,evidence FROM coverage_reviews
+            WHERE project_key=? ORDER BY seq""", (self.key,))
+        history = (dict(choice=json.loads(r[0]), **json.loads(r[1])) for r in rows)
+        return build_learning_export(self._events(), history=history)
 
     def detail(self, item_id, *, alternative_search=None):
         from dwg_audit.domain.coverage_learning import learning_hints, review_outcome
@@ -479,7 +571,7 @@ class CoverageReview:
         item["machine_prelabel"] = machine_prelabels.hint(labels.get(item_id), detail=True)
         targets = _targets(self.conn, self.run_id, item, alternative_search)
         history = self.conn.execute("""SELECT decision FROM coverage_reviews
-            WHERE project_key=? AND evidence_hash=? ORDER BY seq DESC""", (self.key, row["evidence_hash"]))
+            WHERE project_key=? AND json_extract(evidence,'$.item_id')=? ORDER BY seq DESC""", (self.key, item_id))
         events = self._events()
         event = next((e for e in events if e["item_id"] == item_id), None)
         options = [_option(d, t) for d, _, t in targets[:8]]
@@ -505,8 +597,13 @@ class CoverageReview:
             raise ValueError("请选择纠正对象或填写纠正说明")
         if alternative_id and action != "correct":
             raise ValueError("只有纠正操作可指定备选对象")
-        item = observed_item(json.loads(row["payload"]))
+        raw = json.loads(row["payload"])
+        item = observed_item(raw)
         targets = _targets(self.conn, self.run_id, item)
+        question = None
+        if item.get("coverage_status") == "candidate":
+            _, overrides, _ = self._candidates()
+            question = overrides.get(item_id)
         alternative = next((t for _, key, t in targets if key == alternative_id), None)
         if alternative_id and not alternative:
             raise ValueError("备选对象必须是本页可定位的另一类对象")
@@ -519,7 +616,11 @@ class CoverageReview:
         target_id = target["item_id"] if target else None
         evidence = dict(**self.scope, project_key=self.key, source_sha256=row["source_sha256"],
                         evidence_hash=row["evidence_hash"], item_id=item_id, item=item,
-                        alternative=alternative, alternatives=options, alternatives_complete=False)
+                        alternative=alternative, alternatives=options, alternatives_complete=False,
+                        snapshot=_snapshot(raw, targets), question=question,
+                        main_question=bool(question and question["queue"] == "pending"))
+        self.conn.execute("UPDATE coverage_items SET replay=NULL WHERE run_id=? AND item_id=?",
+                          (self.run_id, item_id))
         self.conn.execute("""INSERT INTO coverage_reviews
             (project_key,evidence_hash,alternative_id,alternative_hash,action,decision,evidence)
             VALUES (?,?,?,?,?,?,?)""", (self.key, row["evidence_hash"], target_id,
