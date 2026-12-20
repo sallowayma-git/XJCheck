@@ -79,6 +79,8 @@ export const defaultReviewQuery: CoverageQuery = {
 export const reviewReasons: Record<string, string> = {
   lead_verified: "已核实端口与引线",
   human_uncertain: "人工标记存疑",
+  evidence_changed: "证据已变化，请重新判断",
+  model_conflict: "模型去向与原生记录不符",
   human_conflict: "相关线段或端口已有人工异议",
   trace_unavailable: "缺少可用的引线证据，请重新分析或核对原图",
   audit_incomplete: "项目尚未完成全局校验",

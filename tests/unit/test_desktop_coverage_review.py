@@ -119,7 +119,75 @@ def test_queue_counts_and_human_overrides_are_reversible_without_model_labels(tm
     store.commit_session_snapshot("two", [next_run])
     assert page("human", "two")["items"][0]["decision"]["action"] == "reject"
     store.commit_session_snapshot("three", [_supported_project(tmp_path, "three", "changed")])
-    assert page("human", "three")["total"] == 0 and page("automatic", "three")["total"] == 1
+    assert page("human", "three")["total"] == page("automatic", "three")["total"] == 0
+    assert page("pending", "three")["items"][0]["candidate_decision"]["changed"] == ["来源图纸"]
+
+
+def test_archived_evidence_and_choice_are_project_scoped_and_rechecked(tmp_path):
+    store = DesktopStateStore(tmp_path / "ledger.db")
+
+    def run(name, record="QD2", root=tmp_path):
+        project = _supported_project(root, name, "old" if name == "one" else "new")
+        p = project["coverage"][0]
+        p["candidate_decision"].update(status="review", reason="conflicting_pairs")
+        p["lead_trace"].update(status="review", comparison="conflict",
+                               geometry=dict(wire_handles=["W"], terminals=[dict(identity="QD1")]),
+                               cad=dict(terminals=[dict(identity=record)]))
+        store.commit_session_snapshot(name, [project])
+        return lambda command, **kw: store.coverage_request("P", name, command, **kw)
+
+    call = run("one")
+    call("set-coverage-decision", item_id="p", action="confirm", contact="confirmed")
+    assert run("other", root=tmp_path / "another")("export-coverage-learning")["judgments"] == []
+    call = run("two")
+    export = call("export-coverage-learning")
+    row, = export["judgments"]
+    assert row["main_question"] and row["active"] and row["choice"]["contact"] == "confirmed"
+    assert row["question"]["explanation"] == "图面走到 QD1，记录为 QD2。"
+    snap = row["snapshot"]
+    assert snap["local_geometry"]["wires"][0]["coordinates"] == [[5, 10], [8, 10]]
+    assert snap["candidates"][0]["item_id"] == "w"
+    assert snap["network"]["top_id"] == "peer"
+    assert snap["drawing"]["terminals"][0]["identity"] == "QD1"
+    assert snap["record"]["terminals"][0]["identity"] == "QD2"
+    assert export["samples"] and "snapshot" not in json.dumps(export["samples"])
+    call = run("three", record="QD3")
+    page = call("load-result-coverage", decision_filter="candidate_pending")
+    item, = page["items"]
+    assert not item["decision"] and "原生记录已变化" in item["candidate_decision"]["explanation"]
+    assert not call("export-coverage-learning")["samples"]
+    call("set-coverage-decision", item_id="p", action="reject")
+    call("set-coverage-decision", item_id="p", action="undo")
+    export = run("four")("export-coverage-learning")
+    assert not export["samples"] and not any(r["active"] for r in export["judgments"])
+    assert [r["choice"]["action"] for r in export["judgments"]] == ["confirm", "reject", "undo"]
+
+
+def test_model_disagreement_is_a_question_with_two_distinct_markers(tmp_path):
+    store = DesktopStateStore(tmp_path / "conflict.db")
+    project = _project(tmp_path)
+    p = project["coverage"][0]
+    p["candidate_decision"] = dict(version="physical-contact-v3", status="review", reason="model_conflict",
+                                   lead=dict(suggestion="QD1", point=[8, 10]))
+    p["lead_trace"] = dict(cad=dict(terminals=[dict(identity="QD2", point=[8, 20])]))
+    store.commit_session_snapshot("one", [project])
+    page = store.coverage_request("P", "one", "load-result-coverage", decision_filter="candidate_pending")
+    item, = page["items"]
+    assert item["candidate_decision"]["explanation"] == "模型指向 QD1，记录为 QD2。"
+    preview = render_project_preview(project_id="P", run_id="one", output_dir=tmp_path,
+                                     state_db_path=store.db_path, issue_id="coverage:p")
+    for side in ("geometry", "cad"):
+        assert f'data-side="{side}"' in preview["preview_svg"]
+
+
+def test_review_schema_upgrades_existing_inventory_without_losing_rows(tmp_path):
+    path = tmp_path / "old.db"
+    store = DesktopStateStore(path)
+    store.commit_session_snapshot("one", [_project(tmp_path)])
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE coverage_items DROP COLUMN replay")
+    store = DesktopStateStore(path)
+    assert store.coverage_request("P", "one", "load-result-coverage")["total"] == 4
 
 
 def test_human_conflicts_use_the_chosen_wire_and_distinguish_object_from_contact(tmp_path):

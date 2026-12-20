@@ -205,7 +205,7 @@ def review_outcome(event: dict, events: list[dict] | None = None) -> dict:
     return {"knowledge": knowledge, "sample": bool(samples), "ranking": False, "reason": reason}
 
 
-def build_learning_export(events: list[dict]) -> dict:
+def build_learning_export(events: list[dict], *, history=None) -> dict:
     active = _active(events)
     knowledge = list(_knowledge(active))
     slots = {(row["project_key"], tuple(row["slot_key"])) for row in knowledge if row["conflict"]}
@@ -234,7 +234,7 @@ def build_learning_export(events: list[dict]) -> dict:
             samples.append({**reviews[-1], "event_ids": ids})
     # Desktop alternatives are a truncated neighbourhood. They provide neither
     # exclusivity nor exhaustive binary decisions required by candidate_ranking.
-    return {
+    result = {
         "schema_version": SCHEMA_VERSION, "knowledge": knowledge, "samples": samples,
         "ranking_groups": [], "contact_conflicts": contact_conflicts,
         "counts": {
@@ -242,3 +242,8 @@ def build_learning_export(events: list[dict]) -> dict:
             "conflicts": len(slots) + len(contact_conflicts), "ranking_groups": 0,
         },
     }
+    if history is not None:
+        ids = {event["event_id"] for event in active}
+        result["judgments"] = [dict(row, active=row["choice"]["event_id"] in ids) for row in history]
+        result["counts"]["judgments"] = len(result["judgments"])
+    return result
