@@ -4,7 +4,7 @@ import { resolveSheetName } from "../lib/issueLocations"
 import {
   actionLabels, contactLabels, coordinateText, coverageLabels, initialCoverageQuery, itemName, reasonLabels,
   bindingLabels, contactRoleName, coverageFilter, machineItemLabel, machineLabels,
-  candidateViews, defaultReviewQuery, reviewReasons,
+  candidateViews, defaultReviewQuery, reviewReasons, contactVersion, leadGuidance, reviewQuestion,
   type CoveragePage, type CoverageRun, type CoverageQuery, type CoverageDetail, type CoverageItem,
   type CoverageSheet, type Decision, type Alternative, type ContactRole,
 } from "../lib/coverage"
@@ -73,6 +73,17 @@ const reasonName = (code?: string) => code && (reviewReasons[code] || pinReasons
 
 type OpenRelated = (kind: string, itemId: string) => void
 
+const priorityLabels = { conflict: "冲突或拦截", destination: "已有去向", unknown: "证据不足" }
+
+function Destinations({ item }: { item: CoverageItem }) {
+  if (item.decision) return null
+  return leadGuidance(item).map(row => (
+    <span key={row.label} className="cov-destination" data-conflict={item.lead_trace?.comparison === "conflict"}>
+      <b>{row.label}</b>　{row.text}
+    </span>
+  ))
+}
+
 function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; openRelated: OpenRelated; locked: boolean }) {
   if (item.coverage_status !== "candidate") return null
   const result = item.candidate_decision
@@ -80,7 +91,8 @@ function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; ope
   const automatic = result?.status === "automatic" && !item.decision
   return <div className={automatic ? "cov-rank-hint" : "cov-clue"}>
     <strong>{result?.reason === "human_conflict" ? "相关人工意见需要核对" : item.decision ? "已记录人工意见" : automatic ? "自动核实 · 无需操作" : "请核对"}</strong>
-    <div>{item.decision ? decisionText(item.decision) : reasonName(result?.reason ?? "trace_unavailable")}</div>
+    <div>{item.decision ? decisionText(item.decision) : reviewQuestion(item) ?? reasonName(result?.reason ?? "trace_unavailable")}</div>
+    <Destinations item={item} />
     {result?.conflicting_items?.map(other => <div key={other.item_id}>
       <button className="ghost-button" disabled={locked} onClick={() => openRelated(other.kind, other.item_id)}>
         查看{other.kind === "wire" ? "线段" : "端口"} {other.handle} · {decisionText(other)}
@@ -91,7 +103,6 @@ function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; ope
       {ref.sheet_id} · 端子表 {ref.name}（行 {ref.row}）{ref.reason === "source_reference_unverified"
         ? "的表头或引用来源未核实。" : "的引用与当前接点未能完整互证。"}
     </div>)}
-    {result?.lead?.suggestion && !automatic && <div>建议核对去向 <strong>{result.lead.suggestion}</strong>，请按原图确认。</div>}
     {trace?.gap && <div>导线 {trace.gap.wire_handle} 的线端与原生记录所指的 {trace.gap.registered} 相距 {trace.gap.distance} 个绘图单位。{automatic ? "已核实去向，保留原始间隙。" : "请查看是否存在间隙。"}</div>}
     {trace?.gap?.same_offset && <div>同一符号的另一接点相对导线 {trace.gap.same_offset.wire_handle} 也偏移了相同距离和方向（X {trace.gap.same_offset.dx}，Y {trace.gap.same_offset.dy}）。保留原始坐标和电气网络。</div>}
     {(trace?.status === "verified" || trace?.status === "offset") && <>
@@ -153,7 +164,7 @@ function PinEvidence({ item }: { item: CoverageItem }) {
       ? `设备框 ${device.frame_handle} 与标签 ${device.label_handle} 双向引用`
       : `两端共同引用标签 ${device.label_handle}`}</div>}
     {component ? <div>本端工程号 <strong>{component.identity}</strong>　标签 {component.label_handle} · 触点文字 {component.pin_text_handle}</div>
-      : pin.local_number && <div>{item.candidate_decision?.status === "automatic"
+      : pin.local_number && !reviewQuestion(item) && <div>{item.candidate_decision?.status === "automatic"
         ? "本端使用图块实例和本地针号定位，不生成新的工程号。"
         : "本端工程号待确认。图块针脚序号仅用于定位。"}</div>}
     {peer && <div>直连对端 <strong>{peer.identity || "工程号待确认"}</strong>　图块 {peer.insert_handle} · 针脚 {peer.local_number} · 标记 {peer.marker_handle}</div>}
@@ -171,7 +182,7 @@ function PinEvidence({ item }: { item: CoverageItem }) {
     {pin.peer_cross_checks?.map((row, i) => <div key={i}>
       {row.kind === "strip_reference" ? "端子排引用" : "对端另一个接点"} · {row.sheet_id} 记录 {row.other} 与 {peer?.identity} 的接线
     </div>)}
-    {pin.reason && item.lead_trace?.status !== "verified" && <div>{pinReasons[pin.reason] || "接线依据不足"}</div>}
+    {pin.reason && !reviewQuestion(item) && item.lead_trace?.status !== "verified" && <div>{pinReasons[pin.reason] || "接线依据不足"}</div>}
   </div>
 }
 
@@ -490,6 +501,8 @@ export function CoverageReview(props: Props) {
       {!native ? <div className="empty-state">请在桌面客户端打开本机校验记录，查看图纸并标注。</div>
         : page && !page.available ? <div className="empty-state">此批次未保存识别覆盖明细，请使用当前版本重新校验项目。</div>
         : <>
+          {page?.available && page.summary?.neural_ranker?.lead_checks?.version !== contactVersion &&
+            <div className="cov-notice" role="status">这是旧版分析结果。请重新分析项目，才能查看图面去向、原生记录互证和新的自动核实结论。</div>}
           {queue && <fieldset className="cov-filters cov-tasks" disabled={blocked} aria-label="端口核对">
             <strong>候选端口</strong>
             {(Object.keys(candidateViews) as Array<keyof typeof candidateViews>).map(key =>
@@ -578,7 +591,7 @@ export function CoverageReview(props: Props) {
                         <button key={item.item_id} aria-current={index === i} disabled={blocked} onClick={() => { setNotice(""); setIndex(i) }}>
                           <span>{page.group_sizes ? `${j + 1}/${items.length}` : query.offset + i + 1} · {item.machine_prelabel && machineQueue ? machineItemLabel(item.machine_prelabel) : coverageLabels[item.coverage_status] ?? item.coverage_status} · {item.decision ? actionLabels[item.decision.action] : item.candidate_decision?.status === "automatic" ? "自动核实" : candidateQueue ? "待复核" : "无人工标注"}</span>
                           {(!item.decision || item.candidate_decision?.reason === "human_conflict") && item.candidate_decision?.status === "review" && <span className="cov-reason" title={reasonName(item.candidate_decision.reason)}>
-                            {item.lead_trace?.gap ? `偏移 ${item.lead_trace.gap.distance} · 原生记录 ${item.lead_trace.gap.registered}` : reasonName(item.candidate_decision.reason)}
+                            {item.lead_trace?.gap ? `偏移 ${item.lead_trace.gap.distance} · 原生记录 ${item.lead_trace.gap.registered}` : reviewQuestion(item) ?? reasonName(item.candidate_decision.reason)}
                           </span>}
                           <strong title={itemName(item)}>{itemName(item)}</strong>
                           {item.pin_binding && <span>{bindingLabels[item.pin_binding.relation]}
@@ -588,8 +601,7 @@ export function CoverageReview(props: Props) {
                           {item.pin_binding?.contact_role?.captions?.[0] && <span>{item.pin_binding.contact_role.captions[0].text}</span>}
                           {item.label_ranking?.status === "missing_target" && <span>未定位原生引用文字</span>}
                           {item.label_ranking?.status === "no_reference" && <span>{referenceGapLabels[item.label_ranking.reason]}</span>}
-                          {item.candidate_decision?.lead?.suggestion && !item.decision && item.candidate_decision.status === "review" &&
-                            <span>建议核对 {item.candidate_decision.lead.suggestion}</span>}
+                          <Destinations item={item} />
                           {item.lead_trace?.gap && item.candidate_decision?.status === "automatic" &&
                             <span>实际偏移 {item.lead_trace.gap.distance}</span>}
                           <span title={label(item)}>{label(item)}</span>
@@ -602,7 +614,8 @@ export function CoverageReview(props: Props) {
                       ? "human_uncertain" : first.candidate_decision?.reason
                     return <details key={first.item_id} className="cov-problem" open={index >= start && index < start + items.length}>
                       <summary>{query.offset + groupIndex + 1} · {first.definition || "未命名符号"} · 针脚 {first.pin_binding?.local_number || "未知"} · {items.length} 项
-                        <span>{reasonName(reason)}</span>
+                        <span>{first.review_priority && <b data-priority={first.review_priority}>{priorityLabels[first.review_priority]}　</b>}
+                          {reason === "human_uncertain" ? reasonName(reason) : reviewQuestion(first) ?? reasonName(reason)}</span>
                       </summary>
                       {buttons}
                     </details>

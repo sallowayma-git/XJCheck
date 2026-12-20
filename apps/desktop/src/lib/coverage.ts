@@ -241,7 +241,16 @@ export type PinBinding = {
   }
 }
 
+type Destination = {
+  port_id?: string
+  insert_handle: string
+  local_number: string
+  identity?: string | null
+  point: number[]
+}
+
 export type CoverageItem = {
+  review_priority?: "conflict" | "destination" | "unknown"
   item_id: string
   kind: "port" | "wire"
   file_id: string
@@ -274,6 +283,10 @@ export type CoverageItem = {
   label_ranking?: LabelRanking
   lead_trace?: {
     status: "verified" | "offset" | "review"
+    comparison?: "agree" | "geometry" | "conflict"
+    geometry?: { status: string; direct_pin?: Destination; terminals: Destination[]; wire_handles: string[] }
+    cad?: { terminals: Destination[]; wire_handles: string[]; end_count?: number }
+    proof?: "geometry_and_record"
     path?: { handle: string; junction?: string }[]
     peer?: PinBinding["peer"]
     device?: PinBinding["device"]
@@ -288,6 +301,7 @@ export type CoverageItem = {
     }
   }
   candidate_decision?: {
+    version?: string
     status: "review" | "automatic"
     reason: string
     scope?: "internal_lead" | "component_pin" | "physical_lead"
@@ -351,12 +365,57 @@ export function checkCoverageTarget<T extends ResponseRun & { item?: CoverageIte
   return result
 }
 
+export const contactVersion = "physical-contact-v3"
+
+function destinationText(p: Destination) {
+  const location = `图块 ${p.insert_handle} · 针脚 ${p.local_number}`
+  return p.identity ? `${p.identity}（${location}）` : `${location}（${coordinateText([p.point])}）`
+}
+
+export function leadGuidance(item: CoverageItem) {
+  const trace = item.lead_trace
+  const drawn = trace?.geometry?.terminals ?? []
+  const declared = trace?.cad?.terminals ?? []
+  const rows = (label: string, ports: Destination[]) => ({ label, text: ports.map(destinationText).join("、") })
+  if (trace?.comparison === "conflict") {
+    return [rows("图面走线", drawn), rows("原生记录", declared)]
+  }
+  if (drawn.length) return [rows(trace?.comparison === "agree" ? "图面与原生记录一致" : "仅图面走线", drawn)]
+  if (trace?.geometry?.direct_pin) return [rows("仅图面走线", [trace.geometry.direct_pin])]
+  const decision = item.candidate_decision
+  const suggestion = decision?.lead?.suggestion
+  if (decision?.status === "review" && decision.version === contactVersion && suggestion
+      && trace?.geometry?.status === "complete"
+      && trace.geometry.wire_handles.length === 1 && (trace.cad?.wire_handles.length ?? 0) <= 1) {
+    return [{ label: "模型建议", text: suggestion }]
+  }
+  return []
+}
+
+export function reviewQuestion(item: CoverageItem) {
+  const trace = item.lead_trace
+  const reason = item.candidate_decision?.reason
+  if (reason === "human_conflict" || reason === "audit_conflict" || reason === "open_references") return
+  if (trace?.comparison === "conflict") return "去向冲突，请核对图面走线与原生记录。"
+  if (trace?.geometry?.status === "limit") return "遍历已达上限，未采用部分结果。请核对完整走线。"
+  if (trace?.geometry?.direct_pin) return "这个位置的对端编号是什么？"
+  if (trace?.comparison !== "agree") return
+  if (reason === "own_marker_unproven" || reason === "source_contact_unproven") return "本端是哪个针脚？"
+  if (reason === "missing_peer_number") return "这个位置的对端编号是什么？"
+  if (reason === "foreign_branch" || reason === "record_number_mismatch") {
+    if ((trace.geometry?.terminals.length ?? 0) > 1) return "图面通向多个端子，请核对各分支。"
+    if (!trace.geometry?.terminals[0]?.identity) return "请核对对端编号。"
+    if ((trace.cad?.end_count ?? 0) > 1) return "原生记录另有端点或编号，请核对完整记录。"
+  }
+}
+
 export function itemName(item: CoverageItem): string {
   if (item.kind === "wire") return `线段 ${item.handle || item.item_id}`
   const pin = item.pin_binding
   if (pin?.local_number) {
     const local = pin.component?.identity || (pin.contact_role ? contactRoleName(pin.contact_role) : `本地针脚 ${pin.local_number}`)
-    const peer = item.lead_trace?.peer?.identity || pin.peer?.identity || (pin.peer && `图块 ${pin.peer.insert_handle} 针脚 ${pin.peer.local_number}`)
+    const peer = item.lead_trace?.comparison ? undefined
+      : item.lead_trace?.peer?.identity || pin.peer?.identity || (pin.peer && `图块 ${pin.peer.insert_handle} 针脚 ${pin.peer.local_number}`)
     return [peer ? local + " → " + peer : local, item.insert_handle && "图块 " + item.insert_handle].filter(Boolean).join(" · ")
   }
   const native = item.native_evidence
