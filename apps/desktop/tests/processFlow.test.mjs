@@ -55,7 +55,7 @@ test("multiple projects with the same name accumulate by root and run, including
   const view = describeFlow(flow, false, null)
   assert.deepEqual([view.sheets, view.processed, view.cached, view.failed, view.pairs, view.issues], [10, 10, 4, 0, 902, 54])
   assert.equal(view.rank.local, "网络介入 51 项")
-  assert.deepEqual(view.queue, { total: 78, automatic: 44, pending: 32, human: 2, auditConflicts: 1, humanConflicts: 0 })
+  assert.deepEqual(view.queue, { total: 78, automatic: 44, pending: 32, problems: 32, diagnostic: 0, excluded: 0, human: 2, auditConflicts: 1, humanConflicts: 0 })
   assert.equal(advanceFlow(flow, ranked("a")), flow)
 })
 
@@ -121,7 +121,7 @@ test("only completed projects with consistent outcomes can report solved cases",
   const network = { intervened: 49, solved: 14, manual: 35 }
   const project = { ...a, candidate_summary: { ...a.candidate_summary, network } }
   const done = describeFlow(apply(ranked("a"), finish(project)), false, null)
-  assert.equal(done.rank.local, "网络介入 49 项 · 解决 14 项 · 留给人工 35 项")
+  assert.equal(done.rank.local, "网络介入 49 项 · 解决 14 项 · 未核销 35 项")
   const zero = { lead_checks: { candidates: 1, ranked: 0 } }
   assert.equal(describeFlow(apply(ranked("a", zero), finish(a)), false, null).rank.local, "网络介入 0 项")
 })

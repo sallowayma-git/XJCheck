@@ -52,7 +52,7 @@ export function networkOutcome(results: Array<{ intervened: number; solved: numb
     solved += row.solved
     manual += row.manual
   }
-  return `网络介入 ${count} 项 · 解决 ${solved} 项 · 留给人工 ${manual} 项`
+  return `网络介入 ${count} 项 · 解决 ${solved} 项 · 未核销 ${manual} 项`
 }
 
 type Suggestion = {

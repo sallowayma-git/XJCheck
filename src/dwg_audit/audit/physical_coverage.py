@@ -326,15 +326,28 @@ def _classification(classes, *, connected, explicit_reserve=False):
     return "unknown"
 
 
-def _summary(rows, *, port):
+def _proven_internal(link):
+    # The SW device-internal builder has already checked both endpoints and
+    # their categories. Legacy link IDs alone do not prove common ownership.
+    label = link.get("device_label")
+    return (link.get("relation") == "device_internal" and link.get("overruled_by_pair") is False
+            and link.get("port_id") and link.get("endpoint_identity") and label
+            and label.casefold() == (link.get("element_label") or "").casefold())
+
+
+def _summary(rows, *, port, internal_ids=()):
     counts = Counter(row["coverage_status"] for row in rows)
     observed = "contact_observed" if port else "wire_evidence"
     eligible = [row for row in rows if row.get(observed) and row["in_audit_scope"]
                 and row["coverage_status"] != "candidate"]
+    internal = [row for row in eligible if row["coverage_status"] == "audit_only"
+                and any(r.get("kind") == "device_internal" and r["id"] in internal_ids for r in row["relations"])]
+    excluded = {id(row) for row in internal}
+    eligible = [row for row in eligible if id(row) not in excluded]
     covered = sum(row["coverage_status"] == "project_relation" for row in eligible)
     reason_codes = Counter(reason for row in rows if row["coverage_status"] in {"connected_unresolved", "review_only"}
                            for reason in row["reason_codes"])
-    return {"observations": len(rows), "eligible_observed": len(eligible), "project_relations": covered,
+    return {"observations": len(rows), "excluded_internal": len(excluded), "eligible_observed": len(eligible), "project_relations": covered,
             "project_relation_fraction": covered / len(eligible) if eligible else None,
             "status_counts": dict(sorted(counts.items())), "unresolved_reason_counts": dict(sorted(reason_codes.items()))}
 
@@ -364,7 +377,7 @@ def annotate_candidate_evidence(candidates, wires, primitives, unregistered, lin
         segments[(*_port_scope(wire), wire["handle"])].append(wire)
     for link in links:
         internal[(*_port_scope(link), link.get("element_insert_handle"), link.get("element_port_number"),
-                  link.get("wire_handle"))].append(link["link_id"])
+                  link.get("wire_handle"))].append(link)
     for c in candidates:
         point = c["coordinates"][0]
         scope = _port_scope(c)
@@ -383,8 +396,14 @@ def annotate_candidate_evidence(candidates, wires, primitives, unregistered, lin
             "port_number": number, "wire_handle": handle, "wire_id": wire.get("wire_id"),
             "pairs": [{"id": r["id"], "status": r["status"]} for r in wire.get("relations", ())
                       if r.get("status") and r["status"] != "discard"],
-            "internal_links": internal[(*owner, number, handle)] if number and handle and wire else [],
+            "internal_links": [],
         }
+        links_here = internal[(*owner, number, handle)] if number and handle and wire else []
+        c["native_evidence"]["internal_links"] = [link["link_id"] for link in links_here]
+        if len(links_here) == 1 and _proven_internal(links_here[0]):
+            c["native_evidence"]["internal_proof"] = {
+                key: links_here[0][key] for key in ("link_id", "port_id", "device_label", "endpoint_identity")
+            }
 
 
 def build_physical_coverage(artifacts, *, config=None, page_classifications=None, cross_page=None,
@@ -581,9 +600,11 @@ def build_physical_coverage(artifacts, *, config=None, page_classifications=None
     for field, rows in observation_kinds.items():
         for row in rows:
             page_rows[(row["file_id"], row["sheet_id"])][field][row["coverage_status"]] += 1
+    internal_ids = {link["link_id"] for link in (device_internal or {}).get("links", ()) if _proven_internal(link)}
     summary = {"schema_version": 1, "project_id": project_id,
                "denominator": "observed_physical_evidence_in_audit_scope", "ground_truth_recall": None,
-               "ports": _summary(physical_ports, port=True), "wires": _summary(wires, port=False),
+               "ports": _summary(physical_ports, port=True, internal_ids=internal_ids),
+               "wires": _summary(wires, port=False, internal_ids=internal_ids),
                "observed_networks": len(networks),
                "pages": [{"file_id": scope[0], "sheet_id": scope[1], **counts}
                          for scope, counts in sorted(page_rows.items())]}

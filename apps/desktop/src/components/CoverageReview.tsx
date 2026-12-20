@@ -4,7 +4,7 @@ import { resolveSheetName } from "../lib/issueLocations"
 import {
   actionLabels, contactLabels, coordinateText, coverageLabels, initialCoverageQuery, itemName, reasonLabels,
   bindingLabels, contactRoleName, coverageFilter, machineItemLabel, machineLabels,
-  candidateViews, defaultReviewQuery, reviewReasons, contactVersion, leadGuidance, reviewQuestion,
+  candidateViews, diagnostics, defaultReviewQuery, reviewReasons, contactVersion, leadGuidance, reviewQuestion,
   type CoveragePage, type CoverageRun, type CoverageQuery, type CoverageDetail, type CoverageItem,
   type CoverageSheet, type Decision, type Alternative, type ContactRole,
 } from "../lib/coverage"
@@ -15,6 +15,7 @@ import "./CoverageReview.css"
 
 type Props = CoverageRun & Pick<LocationPreviewPaneProps, "clientSessionId" | "clientSessionEpoch" | "previewMode"> & {
   onSummary: (summary: NonNullable<CoveragePage["candidate_summary"]>) => void
+  issueId?: string
   onClose: () => void
 }
 
@@ -84,15 +85,24 @@ function Destinations({ item }: { item: CoverageItem }) {
   ))
 }
 
+function queueLabel(item: CoverageItem) {
+  const queue = item.candidate_decision?.queue
+  return queue && { pending: "需要判断", diagnostic: "诊断 · 未核实", attached: "关联告警 · 未核实", excluded: "内部连接 · 已排除" }[queue]
+}
+
 function CandidateCheck({ item, openRelated, locked }: { item: CoverageItem; openRelated: OpenRelated; locked: boolean }) {
   if (item.coverage_status !== "candidate") return null
   const result = item.candidate_decision
   const trace = item.lead_trace
   const automatic = result?.status === "automatic" && !item.decision
   return <div className={automatic ? "cov-rank-hint" : "cov-clue"}>
-    <strong>{result?.reason === "human_conflict" ? "相关人工意见需要核对" : item.decision ? "已记录人工意见" : automatic ? "自动核实 · 无需操作" : "请核对"}</strong>
-    <div>{item.decision ? decisionText(item.decision) : reviewQuestion(item) ?? reasonName(result?.reason ?? "trace_unavailable")}</div>
+    <strong>{result?.reason === "human_conflict" ? "相关人工意见需要核对" : item.decision ? "已记录人工意见" : automatic ? "自动核实 · 无需操作" : queueLabel(item) ?? "请核对"}</strong>
+    <div>{item.decision && result?.reason !== "human_conflict" ? decisionText(item.decision) : reviewQuestion(item) ?? reasonName(result?.reason ?? "trace_unavailable")}</div>
+    {result?.queue === "diagnostic" && result.category !== "no_lead" &&
+      <div>尚缺依据 · {reasonName(result.reason)}</div>}
     <Destinations item={item} />
+    {!!(trace?.geometry?.terminals?.length || trace?.cad?.terminals?.length) &&
+      <small className="cov-key"><b>○ 图面</b>　<b>□ 原生记录</b>　红圈为本端</small>}
     {result?.conflicting_items?.map(other => <div key={other.item_id}>
       <button className="ghost-button" disabled={locked} onClick={() => openRelated(other.kind, other.item_id)}>
         查看{other.kind === "wire" ? "线段" : "端口"} {other.handle} · {decisionText(other)}
@@ -257,6 +267,7 @@ function ReviewItem({ context, item, title, onSaved, lock, openRelated }: {
   const actions = { confirm: port ? "是端口" : "是导线", reject: port ? "不是端口" : "不是导线", duplicate: "已识别重复", correct: "纠正接线", uncertain: "存疑" } as const
   const dirty = draft !== item.decision
   const automatic = !item.decision && item.candidate_decision?.status === "automatic"
+  const optional = automatic || (!item.decision && !!queueLabel(item) && item.candidate_decision?.queue !== "pending")
 
   useEffect(() => {
     let stale = false
@@ -335,12 +346,12 @@ function ReviewItem({ context, item, title, onSaved, lock, openRelated }: {
             <RankingHint item={detail.item} />
             {detail.item.machine_prelabel && <MachineProposal hint={detail.item.machine_prelabel} />}
           </>}
-          {automatic && <button className="ghost-button" disabled={dirty || busy}
+          {optional && <button className="ghost-button" disabled={dirty || busy}
             aria-expanded={editing} onClick={() => setEditing(value => !value)}>
-            {editing ? "收起纠正表单" : "纠正自动核实结果"}
+            {editing ? "收起标注表单" : automatic ? "纠正自动核实结果" : "添加人工意见"}
           </button>}
-          {(!automatic || editing) && <fieldset disabled={busy}>
-            <legend>人工标注 · {item.decision ? decisionText(item.decision) : item.candidate_decision?.status === "automatic" ? "可选纠正" : "待判断"}</legend>
+          {(!optional || editing) && <fieldset disabled={busy}>
+            <legend>人工标注 · {item.decision ? decisionText(item.decision) : item.candidate_decision?.status === "automatic" ? "可选纠正" : optional ? "可选" : "待判断"}</legend>
             <span className="muted">
               {port ? "先核对红圈处是否为端口。" : "先核对青色线段是否为导线。"}
               确认后可单独判断接线。若图中已记录同一对象，选“已识别重复”。
@@ -390,7 +401,7 @@ function ReviewItem({ context, item, title, onSaved, lock, openRelated }: {
             </div>
             <span className="muted">{busy ? "正在处理…" : dirty ? "请保存或放弃修改后再切换对象。" : "标注保存在本机，原校验结果保持不变。"}</span>
           </fieldset>}
-          {(!automatic || editing || !!detail.history?.length) && <Learning detail={detail} />}
+          {(!optional || editing || !!detail.history?.length) && <Learning detail={detail} />}
         </>}
       </div>
     </div>
@@ -401,7 +412,9 @@ function ReviewItem({ context, item, title, onSaved, lock, openRelated }: {
 export function CoverageReview(props: Props) {
   const { projectId, runId, onClose } = props
   const dialog = useRef<HTMLDialogElement>(null)
-  const [query, setQuery] = useState(defaultReviewQuery)
+  const [query, setQuery] = useState<CoverageQuery>(props.issueId
+    ? { ...defaultReviewQuery, decisionFilter: "candidate_attached", search: props.issueId }
+    : defaultReviewQuery)
   const [page, setPage] = useState<CoveragePage>()
   const [index, setIndex] = useState(0)
   const [locked, setLocked] = useState(false)
@@ -414,6 +427,7 @@ export function CoverageReview(props: Props) {
   const machine = page?.machine_summary
   const machineQueue = query.decisionFilter.startsWith("machine_")
   const candidateQueue = query.decisionFilter.startsWith("candidate_")
+  const diagnosticView = query.decisionFilter === "candidate_diagnostic" || query.decisionFilter.startsWith("candidate_diag_")
   const queue = page?.candidate_summary
   const pageTotal = page?.problem_count ?? page?.total ?? 0
   const sheets = new Map(page?.sheets?.map(sheet => [sheet.sheet_id, sheet]))
@@ -490,7 +504,10 @@ export function CoverageReview(props: Props) {
   return (
     <dialog className="cov-dialog" ref={dialog} aria-label="识别覆盖" onCancel={e => { e.preventDefault(); if (!blocked) onClose() }}>
       <header className="cov-row">
-        <strong>识别覆盖</strong>
+        <strong>{!queue ? "识别覆盖" : diagnosticView ? "诊断 · 未核实"
+          : query.decisionFilter === "candidate_attached" ? "告警关联端口"
+          : query.decisionFilter === "candidate_pending" ? `需要你判断的问题 ${queue.problems ?? queue.pending} 个`
+          : "识别覆盖"}</strong>
         <span className="cov-id" title={projectId + " / " + runId}>{projectId} / {runId}</span>
         {page?.available && <button className="ghost-button" disabled={blocked} onClick={exportLearning}>
           {exporting ? "正在导出…" : "导出项目知识与样本"}
@@ -504,20 +521,30 @@ export function CoverageReview(props: Props) {
           {page?.available && page.summary?.neural_ranker?.lead_checks?.version !== contactVersion &&
             <div className="cov-notice" role="status">这是旧版分析结果。请重新分析项目，才能查看图面去向、原生记录互证和新的自动核实结论。</div>}
           {queue && <fieldset className="cov-filters cov-tasks" disabled={blocked} aria-label="端口核对">
-            <strong>候选端口</strong>
+            <strong>端口</strong>
             {(Object.keys(candidateViews) as Array<keyof typeof candidateViews>).map(key =>
-              <button key={key} className="ghost-button" aria-pressed={query.decisionFilter === "candidate_" + key}
+              <button key={key} className={key === "diagnostic" ? "ghost-button cov-secondary" : "ghost-button"}
+                aria-pressed={key === "diagnostic" ? diagnosticView : query.decisionFilter === "candidate_" + key}
                 onClick={() => filter({ ...initialCoverageQuery, decisionFilter: "candidate_" + key })}>
-                {candidateViews[key]} {key === "all" ? queue.total : queue[key]}
+                {candidateViews[key]} {key === "all" ? queue.total : key === "pending" ? queue.problems ?? queue.pending : queue[key] ?? 0}
               </button>)}
             <button className="ghost-button" aria-pressed={!query.decisionFilter && !query.statusFilter && !query.kind}
               onClick={() => filter(initialCoverageQuery)}>全部观测</button>
             <span className="muted">{networkOutcome([queue.network])}</span>
           </fieldset>}
+          {diagnosticView && queue && <fieldset className="cov-filters cov-categories" disabled={blocked}>
+            <span>仅供查阅</span>
+            {Object.entries(diagnostics).map(([key, name]) =>
+              <button key={key} className="ghost-button" aria-pressed={query.decisionFilter === "candidate_diag_" + key}
+                onClick={() => filter({ ...defaultReviewQuery, decisionFilter: "candidate_diag_" + key })}>
+                {name} {queue.diagnostics?.[key] ?? 0}
+              </button>)}
+          </fieldset>}
           {page && <details className="cov-metrics">
-            <summary>识别覆盖与待复核原因{queue && queue.automatic > 0 &&
+            <summary>识别覆盖与证据分类{queue && queue.automatic > 0 &&
               `　自动核实中含 ${queue.internal} 个内部针脚、${queue.path} 条多段路径`}</summary>
             {queue && <div className="cov-summary">
+              {!!queue.excluded && <span>已排除同装置内部连接 {queue.excluded} 项</span>}
               {Object.entries(queue.reasons).map(([key, n]) => <span key={key}>{reasonName(key)} {n} 项</span>)}
             </div>}
             <CoverageSummary page={page} blocked={blocked}
@@ -551,6 +578,7 @@ export function CoverageReview(props: Props) {
               <option value="">全部标注状态</option><option value="pending">无人工标注</option><option value="reviewed">已标注</option>
               <optgroup label="候选端口">
                 {Object.entries(candidateViews).map(([key, name]) => <option key={key} value={"candidate_" + key}>{name}</option>)}
+                {Object.entries(diagnostics).map(([key, name]) => <option key={key} value={"candidate_diag_" + key}>诊断 · {name}</option>)}
               </optgroup>
               <optgroup label="识别核对">
                 <option value="contact_role">已定位的开关触点</option>
@@ -572,7 +600,7 @@ export function CoverageReview(props: Props) {
             : loading ? <div className="empty-state" role="status">正在读取识别覆盖…</div>
             : !selected || !page ? <div className="empty-state">
               {query.decisionFilter === "candidate_pending" && queue?.pending === 0
-                ? queue.total ? "候选端口已处理完。可抽查自动核实项，或返回查看接线问题。" : "本项目没有候选端口。可查看全部观测或返回接线问题。"
+                ? "没有待判断项。诊断中的端口尚未核实，可按需查阅。"
                 : "没有符合条件的对象，可调整筛选。"}
             </div>
             : <div className="cov-main">
@@ -589,7 +617,7 @@ export function CoverageReview(props: Props) {
                       const i = start + j
                       return (
                         <button key={item.item_id} aria-current={index === i} disabled={blocked} onClick={() => { setNotice(""); setIndex(i) }}>
-                          <span>{page.group_sizes ? `${j + 1}/${items.length}` : query.offset + i + 1} · {item.machine_prelabel && machineQueue ? machineItemLabel(item.machine_prelabel) : coverageLabels[item.coverage_status] ?? item.coverage_status} · {item.decision ? actionLabels[item.decision.action] : item.candidate_decision?.status === "automatic" ? "自动核实" : candidateQueue ? "待复核" : "无人工标注"}</span>
+                          <span>{page.group_sizes ? `${j + 1}/${items.length}` : query.offset + i + 1} · {item.machine_prelabel && machineQueue ? machineItemLabel(item.machine_prelabel) : coverageLabels[item.coverage_status] ?? item.coverage_status} · {item.decision ? actionLabels[item.decision.action] : item.candidate_decision?.status === "automatic" ? "自动核实" : queueLabel(item) ?? "无人工标注"}</span>
                           {(!item.decision || item.candidate_decision?.reason === "human_conflict") && item.candidate_decision?.status === "review" && <span className="cov-reason" title={reasonName(item.candidate_decision.reason)}>
                             {item.lead_trace?.gap ? `偏移 ${item.lead_trace.gap.distance} · 原生记录 ${item.lead_trace.gap.registered}` : reviewQuestion(item) ?? reasonName(item.candidate_decision.reason)}
                           </span>}

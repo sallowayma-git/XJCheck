@@ -58,7 +58,7 @@ test("network counts replace duplicates and never use text ranking totals", () =
   const flow = finish(finish(finish({}, "one", result), "one", result), "two", result)
   assert.equal(summarizeRanking(flow, false, true).state, "网络介入 14 项")
   const network = { intervened: 7, solved: 2, manual: 5 }
-  assert.equal(networkOutcome([network, network]), "网络介入 14 项 · 解决 4 项 · 留给人工 10 项")
+  assert.equal(networkOutcome([network, network]), "网络介入 14 项 · 解决 4 项 · 未核销 10 项")
   assert.equal(networkOutcome([network, { ...network, solved: 0 }]), undefined)
 })
 
