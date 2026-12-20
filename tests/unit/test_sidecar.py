@@ -91,7 +91,7 @@ def test_all_process_results_use_each_committed_queue(monkeypatch, tmp_path: Pat
         manifest.write_text(json.dumps(dict(data, project_id=directory.name)), encoding="utf-8")
         with gzip.open(directory / "findings" / "physical_coverage.jsonl.gz", "wt", encoding="utf-8") as stream:
             if index:
-                # A local proposal without proof must stay pending after import.
+                # An old proposal without proof must be traceable but cannot be verified.
                 stream.write(json.dumps(dict(kind="port", project_id=directory.name, file_id="F1", sheet_id="S1",
                     port_id="pin", coverage_status="candidate", native_evidence={},
                     candidate_decision=dict(status="supported", reason="awaiting_audit"))) + "\n")
@@ -114,7 +114,8 @@ def test_all_process_results_use_each_committed_queue(monkeypatch, tmp_path: Pat
     for index, (event, run) in enumerate(zip(saved, runs, strict=True)):
         counts = store.load_project_summary(run["project_id"], run["run_id"])["candidate_summary"]
         assert event["candidate_summary"] == run["candidate_summary"] == counts
-        assert (counts["total"], counts["automatic"], counts["pending"]) == (index, 0, index)
+        assert (counts["total"], counts["automatic"], counts["pending"]) == (index, 0, 0)
+        assert counts["diagnostic"] == counts["diagnostics"]["unknown"] == index
 
 
 def test_analyze_session_discards_workspace_when_workflow_fails(monkeypatch, tmp_path: Path) -> None:

@@ -64,7 +64,12 @@ export const initialCoverageQuery: CoverageQuery = {
 }
 
 export const candidateViews = {
-  pending: "待复核", automatic: "自动核实", human: "人工已处理", all: "全部候选",
+  pending: "需要判断", automatic: "自动核实", human: "人工已处理", attached: "关联告警", all: "全部候选", diagnostic: "诊断",
+}
+
+export const diagnostics = {
+  no_lead: "无唯一引线", agree: "去向一致，依据不足", unnumbered: "直达无编号针脚",
+  record: "有记录，图面未走通", no_record: "无可用记录", unknown: "未知形态",
 }
 
 export const defaultReviewQuery: CoverageQuery = {
@@ -303,6 +308,9 @@ export type CoverageItem = {
   candidate_decision?: {
     version?: string
     status: "review" | "automatic"
+    queue?: "pending" | "diagnostic" | "attached" | "excluded"
+    explanation?: string
+    category?: string
     reason: string
     scope?: "internal_lead" | "component_pin" | "physical_lead"
     issue_ids?: string[]
@@ -334,6 +342,9 @@ export type CoveragePage = ResponseRun & {
   candidate_summary?: {
     total: number; pending: number; automatic: number; human: number
     path: number; internal: number; problems?: number
+    attached: number; diagnostic: number; excluded: number
+    by_issue: Record<string, number>
+    diagnostics: Record<string, number>
     network?: { intervened: number; solved: number; manual: number }
     reasons: Record<string, number>
   }
@@ -382,18 +393,20 @@ export function leadGuidance(item: CoverageItem) {
   }
   if (drawn.length) return [rows(trace?.comparison === "agree" ? "图面与原生记录一致" : "仅图面走线", drawn)]
   if (trace?.geometry?.direct_pin) return [rows("仅图面走线", [trace.geometry.direct_pin])]
+  if (declared.length) return [rows("原生记录", declared)]
   const decision = item.candidate_decision
   const suggestion = decision?.lead?.suggestion
   if (decision?.status === "review" && decision.version === contactVersion && suggestion
       && trace?.geometry?.status === "complete"
       && trace.geometry.wire_handles.length === 1 && (trace.cad?.wire_handles.length ?? 0) <= 1) {
-    return [{ label: "模型建议", text: suggestion }]
+    return [{ label: "模型建议，未经记录验证", text: suggestion }]
   }
   return []
 }
 
 export function reviewQuestion(item: CoverageItem) {
   const trace = item.lead_trace
+  if (item.candidate_decision?.explanation) return item.candidate_decision.explanation
   const reason = item.candidate_decision?.reason
   if (reason === "human_conflict" || reason === "audit_conflict" || reason === "open_references") return
   if (trace?.comparison === "conflict") return "去向冲突，请核对图面走线与原生记录。"

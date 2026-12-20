@@ -21,6 +21,8 @@ export type InspectorTechnicalRow = { label: string; value: string; mono?: boole
 
 export type IssueInspectorProps = {
   issue: IssueSummary
+  linkedCount?: number
+  onOpenLinked?: () => void
   /** 原始处理分桶（error / warning / review）。 */
   handlingClass: string
   projectId: string | null
@@ -76,7 +78,7 @@ function highlightFor(group: SheetGroup | null, activeView: LocationView | null)
 }
 
 export function IssueInspector({
-  issue,
+  issue, linkedCount, onOpenLinked,
   handlingClass,
   projectId,
   runId,
@@ -136,6 +138,9 @@ export function IssueInspector({
           <strong>{narrative.title}</strong>
         </div>
         <p className="issue-lead">{narrative.lead}</p>
+        {!!linkedCount && <button className="ghost-button" onClick={onOpenLinked}>
+          查看此告警关联的 {linkedCount} 个端口
+        </button>}
         {narrative.comparison ? (
           <p className="issue-compare">
             <span>对比</span>

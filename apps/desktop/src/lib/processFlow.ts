@@ -115,15 +115,20 @@ export function refreshQueue(flow: ProcessFlow, runId: string, summary: Candidat
 // unknown, even when we have a local model result for that project.
 export function combinedQueue(projects: RecentProject[]) {
   if (!projects.length) return null
-  const result = { total: 0, automatic: 0, pending: 0, human: 0, auditConflicts: 0, humanConflicts: 0 }
+  const result = { total: 0, automatic: 0, pending: 0, problems: 0, diagnostic: 0, excluded: 0, human: 0, auditConflicts: 0, humanConflicts: 0 }
   for (const { candidate_summary: s } of projects) {
-    if (!s || ![s.total, s.automatic, s.pending, s.human].every(n => Number.isSafeInteger(n) && n >= 0)
-        || s.automatic + s.pending + s.human !== s.total) return null
+    if (!s) return null
+    const counts = [s.automatic, s.pending, s.human, s.diagnostic ?? 0, s.attached ?? 0, s.excluded ?? 0]
+    if (![s.total, s.problems ?? s.pending, ...counts].every(n => Number.isSafeInteger(n) && n >= 0)
+        || counts.reduce((sum, n) => sum + n, 0) !== s.total || (s.problems ?? 0) > s.pending) return null
+    result.problems += s.problems ?? s.pending
+    result.diagnostic += s.diagnostic ?? 0
+    result.excluded += s.excluded ?? 0
     result.total += s.total
     result.automatic += s.automatic
     result.pending += s.pending
     result.human += s.human
-    result.auditConflicts += s.reasons?.audit_conflict ?? 0
+    result.auditConflicts += s.attached ?? s.reasons?.audit_conflict ?? 0
     result.humanConflicts += s.reasons?.human_conflict ?? 0
   }
   return result
@@ -160,7 +165,7 @@ export function describeFlow(flow: ProcessFlow, analyzing: boolean, failure: str
     rank: failure ? "未完成核对" : rank.active ? "正在本机核对" : rank.received || complete ? rank.local : undefined,
     audit: failure ? "未完成校验" : auditDone ? `接线告警 ${flow.issues} 条`
       : flow.audited.length ? `已校验 ${flow.audited.length} 个项目` : undefined,
-    render: failure ? "未生成分流结果" : queue ? queue.total ? `自动核实 ${queue.automatic} · 待复核 ${queue.pending}` : "无候选端口"
+    render: failure ? "未生成分流结果" : queue ? queue.total ? `需要判断 ${queue.problems} 个问题 · 诊断 ${queue.diagnostic} 项` : "无候选端口"
       : complete ? "未提供候选统计" : undefined,
   }
   const cards = stages.map(([id, label, hint], index) => ({

@@ -4,6 +4,11 @@ export type CandidateSummary = {
   network?: { intervened: number; solved: number; manual: number }
   total: number
   pending: number
+  problems?: number
+  diagnostic?: number
+  attached?: number
+  excluded?: number
+  by_issue?: Record<string, number>
   automatic: number
   human: number
   reasons?: Record<string, number>
