@@ -138,7 +138,7 @@ def _observed_targets(item, targets):
 
 _CONFLICTS = {
     "audit_conflict", "human_conflict", "conflicting_pairs", "conflicting_references", "open_references",
-    "record_number_mismatch", "route_reference_mismatch", "undeclared_branch", "foreign_branch",
+    "route_reference_mismatch", "undeclared_branch",
     "competing_wire_records", "competing_peer_markers", "record_wires_disconnected", "junction_unproven",
 }
 
@@ -149,14 +149,19 @@ def _problem(item):
     reason = decision.get("reason", "trace_unavailable")
     if item.get("decision") and reason != "human_conflict":
         reason = "human_uncertain"
+    elif (item.get("lead_trace") or {}).get("comparison") == "conflict":
+        # A conflict must not bring non-conflicting members of the same
+        # original reason ahead of genuine conflicts in another group.
+        reason = "destination_conflict/" + reason
     return item.get("definition") or "", binding.get("local_number") or "", reason
 
 
 def _priority(item):
     lead = (item.get("candidate_decision") or {}).get("lead") or {}
-    if _problem(item)[2] in _CONFLICTS or lead.get("status") == "different":
+    comparison = (item.get("lead_trace") or {}).get("comparison")
+    if comparison == "conflict" or _problem(item)[2] in _CONFLICTS or lead.get("status") == "different":
         return 0
-    return 1 if lead.get("suggestion") else 2
+    return 1 if comparison in ("agree", "geometry") or lead.get("suggestion") else 2
 
 
 def _problem_page(items, offset, limit):
@@ -349,6 +354,8 @@ class CoverageReview:
         problem_count = group_sizes = None
         if grouped:
             items, problem_count, group_sizes = _problem_page(items, offset, limit)
+            for item in items:
+                item["review_priority"] = ("conflict", "destination", "unknown")[_priority(item)]
         for item in items:
             item["machine_prelabel"] = machine_prelabels.hint(labels.get(item["item_id"]))
         sheets = self.conn.execute("""SELECT sheet_id,file_id,filename,sheet_no,sheet_title FROM page_findings
@@ -381,6 +388,14 @@ class CoverageReview:
         wires, ports = ([item], observed) if item["kind"] == "wire" else (observed, [item])
         binding = item.get("pin_binding") or {}
         trace = item.get("lead_trace") or {}
+        if trace.get("comparison"):
+            drawn = trace["geometry"]
+            points = [*points, *(p["point"] for p in drawn["terminals"] + trace["cad"]["terminals"])]
+            if trace.get("status") == "review" and len(wires) == 1:
+                # Only highlight real traversed segments. A declared target
+                # outside this walk affects framing, never the drawn path.
+                handles = set(drawn["wire_handles"]) - {wires[0]["handle"]}
+                wires.extend(dict(w, branch=True) for _, _, w in targets if w.get("handle") in handles)
         if trace.get("gap"):
             points = [*points, trace["gap"]["endpoint"], trace["gap"]["marker"]]
             if other := trace["gap"].get("same_offset"):

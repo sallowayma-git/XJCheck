@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { checkCoverageTarget, coverageFilter, decisionPayload, initialCoverageQuery, itemName, machineItemLabel } from "../src/lib/coverage.ts"
+import { checkCoverageTarget, coverageFilter, decisionPayload, initialCoverageQuery, itemName, machineItemLabel, leadGuidance, reviewQuestion, contactVersion } from "../src/lib/coverage.ts"
 
 test("overlapping missing-record views retain the agreement category and use the snapshot flags", () => {
   const hint = { category: "agreed", unanimous_without_records: false, unassigned_number: false }
@@ -71,4 +71,69 @@ test("physical slots and peer numbers never form the engineering name of an anon
   assert.equal(itemName(item), "K1-8 → Q5-104 · 图块 B7")
   pin.peer = { insert_handle: "C5", local_number: "3" }
   assert.equal(itemName(item), "K1-8 → 图块 C5 针脚 3 · 图块 B7")
+})
+
+const a = { port_id: "A", insert_handle: "11", local_number: "2", identity: "Q1", point: [5, 9] }
+const b = { ...a, port_id: "B", insert_handle: "22", identity: "Q2" }
+
+function leadItem(comparison, terminals, declared, reason = "foreign_branch") {
+  return {
+    kind: "port",
+    pin_binding: { local_number: "1", peer: a },
+    candidate_decision: { version: contactVersion, status: "review", reason, lead: { suggestion: "WRONG" } },
+    lead_trace: {
+      comparison,
+      geometry: { status: "complete", terminals, wire_handles: ["W"] },
+      cad: { terminals: declared, wire_handles: ["W"] },
+    },
+  }
+}
+
+test("agreed multi-terminal walks list every port and never pick one from the model", () => {
+  const item = leadItem("agree", [a, b], [a, b])
+  const [row] = leadGuidance(item)
+  assert.equal(row.label, "图面与原生记录一致")
+  assert.match(row.text, /Q1.*Q2/)
+  assert.match(reviewQuestion(item), /多个端子/)
+  assert.doesNotMatch(itemName(item), /→/)
+})
+
+test("conflicts show two sets without a single recommended target", () => {
+  const item = leadItem("conflict", [a], [a, b])
+  const rows = leadGuidance(item)
+  assert.deepEqual(rows.map(r => r.label), ["图面走线", "原生记录"])
+  assert.doesNotMatch(rows[0].text, /Q2|WRONG/)
+  assert.match(rows[1].text, /Q1.*Q2/)
+  assert.match(reviewQuestion(item), /去向冲突/)
+  assert.doesNotMatch(itemName(item), /→/)
+})
+
+test("drawn pins without a number show their location and a focused question", () => {
+  const pin = { ...a, identity: null }
+  const item = leadItem("geometry", [], [], "missing_peer_number")
+  item.lead_trace.geometry.direct_pin = pin
+  const [row] = leadGuidance(item)
+  assert.equal(row.label, "仅图面走线")
+  assert.match(row.text, /图块 11.*5, 9/)
+  assert.match(reviewQuestion(item), /编号/)
+  for (const reason of ["source_contact_unproven", "own_marker_unproven"]) {
+    assert.equal(reviewQuestion(leadItem("agree", [a], [a], reason)), "本端是哪个针脚？")
+  }
+  assert.equal(leadGuidance(leadItem("geometry", [a], []))[0].label, "仅图面走线")
+})
+
+test("model suggestions require an unanswered single segment in a current run", () => {
+  const item = leadItem(undefined, [], [], "missing_record")
+  assert.deepEqual(leadGuidance(item), [{ label: "模型建议", text: "WRONG" }])
+  item.candidate_decision.status = "automatic"
+  assert.deepEqual(leadGuidance(item), [])
+  item.candidate_decision.status = "review"
+  item.lead_trace.cad.wire_handles.push("B")
+  assert.deepEqual(leadGuidance(item), [])
+  item.lead_trace.cad.wire_handles.pop()
+  item.lead_trace.geometry.wire_handles.push("B")
+  assert.deepEqual(leadGuidance(item), [])
+  item.lead_trace.geometry.wire_handles.pop()
+  item.candidate_decision.version = "physical-contact-v2"
+  assert.deepEqual(leadGuidance(item), [])
 })
