@@ -45,13 +45,13 @@ def _verified(validation):
 
 
 class _SchematicGeometry:
-    def __init__(self, lines, ports, dots):
+    def __init__(self, lines, ports, dots, *, minimum_length=WALK_POINT_TOL):
         self.ports = _unique(ports, "record_id")
         self.lines = {}
         self.line_id_by_handle = {}
         for handle, row in _unique(lines, "handle").items():
             segment = _segment(row)
-            if segment is not None and math.dist(segment[:2], segment[2:]) > WALK_POINT_TOL:
+            if segment is not None and math.dist(segment[:2], segment[2:]) > minimum_length:
                 self.lines[row["line_id"]] = segment
                 self.line_id_by_handle[handle] = row["line_id"]
         self.dots = [(row["handle"], (row["x"], row["y"])) for row in dots

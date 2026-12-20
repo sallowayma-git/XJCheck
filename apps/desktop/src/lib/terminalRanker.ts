@@ -1,6 +1,7 @@
 /** Only sidecar events can mark inference complete. History has no synthetic run. */
 export type RankingSummary = {
   lead_checks?: {
+    version?: string
     candidates: number
     supported: number
     ranked?: number

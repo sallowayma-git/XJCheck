@@ -58,7 +58,7 @@ def _supported_project(root, run="one", sha="source"):
                                 path=[dict(handle="W", segment=[5, 10, 8, 10])], wire_handles=["W"],
                                 peer=dict(port_id="peer", category="端子", identity="QD1", label_handle="L",
                                           insert_handle="J", point=[8, 10])),
-                candidate_decision=dict(status="supported", version="physical-contact-v2",
+                candidate_decision=dict(status="supported", version="physical-contact-v3",
                                         electrical_union_eligible=False, human_confirmed=False,
                                         training_eligible=False, reason="awaiting_audit", scope="internal_lead",
                                         lead=dict(status="agrees", size=2, version="one", margin=2, top_id="peer"),
@@ -340,7 +340,7 @@ def test_problems_span_sheets_and_pagination_but_never_share_reviews(tmp_path):
     other["sheet_id"] = "T"
     for name, reason, lead in [("x", "conflicting_pairs", {}), ("y", "missing_record", {"suggestion": "N1"})]:
         project["coverage"].append(dict(port, port_id=name, candidate_decision={
-            "version": "physical-contact-v2", "reason": reason, "lead": lead, "status": "review"}))
+            "version": "physical-contact-v3", "reason": reason, "lead": lead, "status": "review"}))
     store.commit_session_snapshot("one", [project])
 
     def page(n):

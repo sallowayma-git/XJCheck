@@ -1,18 +1,18 @@
 """Physical lead evidence for the coverage queue, independent of model scores.
 
 A local contact, an apparatus terminal and an electrical equivalence class
-are three different things. This module proves only the first two. A walk
-never leaves the recorded wires, passes through a symbol or jumps to a name.
+are three different things. The independent drawing walk knows nothing about
+record membership. A record can corroborate a walk, never extend it.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 import json
 import logging
 import math
 
 from dwg_audit.audit.drawn_connector_paths import _NON_WIRE_LAYERS
-from dwg_audit.audit.native_branch_nets import _path
+from dwg_audit.audit.native_branch_nets import _SchematicGeometry, _path
 from dwg_audit.audit.native_component_nets import NativeContactRecords, _component_matches, _geometry, _named_pin
 from dwg_audit.audit.native_pin_binding import EXACT
 from dwg_audit.audit.project_symbol_discovery import CONTACT_TOL
@@ -103,6 +103,63 @@ def _overlaps_edge(segment, edge):
     return min(length, high) - max(0, low) > EXACT
 
 
+class _Drawing:
+    """Whole-page CONNECT geometry, without record ownership or named destinations."""
+
+    def __init__(self, index, dots, scope):
+        lines = [dict(handle=h, line_id=h, start_x=l.start_x, start_y=l.start_y, end_x=l.end_x, end_y=l.end_y)
+                 for (file, sheet, h), rows in index.lines.items() if (file, sheet) == scope and len(rows) == 1
+                 for l in rows if l.layer.upper() == "CONNECT"]
+        visible = [dict(handle=d.handle, x=d.x, y=d.y) for d in dots
+                   if (d.file_id, d.sheet_id) == scope and d.validation.get("visible_planar") is True]
+        page = _SchematicGeometry(lines, (), visible, minimum_length=0)
+        self.lines = page.lines
+        self.dots = dict(page.dots)
+        self.neighbors = page.neighbors(tolerance=EXACT)
+        self.index = index
+        self.scope = scope
+
+    def walk(self, seed, *, limit=4096):
+        # No partial answer on overflow, even if a marker was found earlier.
+        if seed not in self.lines:
+            return "unavailable", {}, {}
+        links = {seed: (None, None)}
+        todo = deque([seed])
+        targets = defaultdict(list)
+        while todo:
+            if len(links) >= limit:
+                return "limit", {}, {}
+            handle = todo.popleft()
+            for side, point in enumerate(_ends(self.lines[handle])):
+                for pin in self.index.at(self.scope, point):
+                    port = pin.registered
+                    if (port and port.category in ("端子", "装置端子")
+                            and port.instance_path == "/" + pin.owner[2] and math.dist(point, pin.point) <= EXACT):
+                        targets[pin].append((handle, side))
+            for other, dot in self.neighbors(handle):
+                if other not in links:
+                    links[other] = (handle, dot)
+                    todo.append(other)
+        return "complete", links, targets
+
+    def path(self, links, target):
+        steps = _path(links, target)
+        path = []
+        for i, step in enumerate(steps):
+            handle = step["line_id"]
+            dot = steps[i + 1]["junction_handle"] if i + 1 < len(steps) else None
+            data = dict(handle=handle, segment=list(self.lines[handle]), junction=dot)
+            if dot:
+                data["junction_point"] = list(self.dots[dot])
+            path.append(data)
+        return path
+
+
+def _destination(pin):
+    # Resolve names only after the geometric search has returned every marker.
+    return dict(**pin.location(), port_id=pin.registered.record_id, identity=pin.terminal())
+
+
 class _Page:
     def __init__(self, index, dots, scope):
         self.geometry = _geometry(index, dots, scope)
@@ -138,6 +195,7 @@ class LeadEvidence:
     def __init__(self, index, data, pairs, *, primitives=(), cross_page=None):
         self.index = index
         self.pages = {}
+        self.drawings = {}
         self.dots = data.connect_dots
         self.records = NativeContactRecords(data, index)
         self.routes = defaultdict(list)
@@ -159,6 +217,123 @@ class LeadEvidence:
                     self.routes[row["file_id"], row["sheet_id"], handle].append(row)
         for pair in pairs:
             self.pairs[pair.file_id, pair.sheet_id, pair.pair_id].append(pair)
+
+    def compare(self, item, trace):
+        hits = item.get("wire_contacts") or []
+        if len(hits) != 1 or hits[0].get("wire_side") not in (0, 1):
+            return
+        scope = item["file_id"], item["sheet_id"]
+        seed = hits[0]["wire_handle"]
+        if scope not in self.drawings:
+            self.drawings[scope] = _Drawing(self.index, self.dots, scope)
+        drawing = self.drawings[scope]
+        status, links, targets = drawing.walk(seed)
+        reached = {p.registered.record_id: p for p in targets}
+        trace["geometry"] = dict(status=status, wire_handles=sorted(links),
+                                 terminals=[_destination(reached[k]) for k in sorted(reached)])
+
+        # PART2 addresses, never the direction model or nearby text, define this set.
+        records = self.routes.get((*scope, seed), ())
+        declared = {}
+        members = set()
+        for record in records:
+            members.update(json.loads(record["wire_handles_json"]))
+            for end in json.loads(record["ends_json"]):
+                if end.get("file_id") != scope[0] or end.get("terminal_handle_kind") != "INSERT":
+                    continue
+                pin = _named_pin(self.index, scope, end)
+                if pin and pin.registered and pin.registered.category in ("端子", "装置端子"):
+                    declared[pin.registered.record_id] = pin
+        cad = dict(record_count=len(records), wire_handles=sorted(members),
+                   terminals=[_destination(declared[k]) for k in sorted(declared)])
+        if len(records) == 1:
+            route = records[0]
+            cad.update(record_id=route.get("record_id"), source_handle=route.get("source_handle"),
+                       end_count=route.get("end_count"))
+        trace["cad"] = cad
+        if not reached:
+            # A direct line may end on an unnumbered switch pin. Do not
+            # project a terminal across the switch or add it to either set.
+            if not declared and len(links) == 1 and trace.get("reason") == "missing_peer_number":
+                pin = self.index.local(item)
+                if pin:
+                    other, reason = self.index.peer(pin, seed, hits[0]["wire_side"])
+                    if other and not reason:
+                        trace["geometry"]["direct_pin"] = other.location()
+                        trace["comparison"] = "geometry"
+            return
+        if not declared:
+            trace["comparison"] = "geometry"
+        elif reached.keys() != declared.keys() or len(records) != 1:
+            trace["comparison"] = "conflict"
+        else:
+            trace["comparison"] = "agree"
+            if (trace["status"] == "review" and len(reached) == 1 and len(targets) == 1
+                    and trace["reason"] in {"direct_proof_missing", "foreign_branch", "record_number_mismatch"}):
+                peer, = targets
+                proof = self._physical_proof(item, drawing, links, targets[peer], records[0], peer)
+                if proof:
+                    trace.update(proof)
+                    trace["previous_reason"] = trace.pop("reason")
+
+    def _physical_proof(self, item, drawing, links, arrivals, route, peer):
+        """Prove only a physical destination. No inference about device ownership."""
+        scope = drawing.scope
+        pin = self.index.local(item)
+        hit, = item["wire_contacts"]
+        seed, side = hit["wire_handle"], hit["wire_side"]
+        binding = item["pin_binding"]
+        native = item["native_evidence"]
+        start = _ends(drawing.lines[seed])[side]
+        if (not pin or pin.owner == peer.owner or not item.get("in_audit_scope")
+                or "TARGET_WIRE_GEOMETRY_VERIFIED" not in item["reason_codes"]
+                or self.index.at(scope, start) != [pin] or math.dist(pin.point, start) > EXACT
+                or not pin.touches(seed, side) or math.dist(start, (hit["x"], hit["y"])) > EXACT
+                or binding.get("marker_handle") != pin.marker or binding.get("local_number") != pin.number
+                or native.get("terminal_handle") != pin.marker or native.get("port_number") not in (pin.number, None)
+                or not native.get("wire_id") or native.get("wire_handle") != seed
+                or (item.get("evidence") or {}).get("competing_primitives")
+                or binding.get("branch_review") or (binding.get("contact_role") or {}).get("reference_conflict")):
+            return None
+        ends = json.loads(route["ends_json"])
+        handles = json.loads(route["wire_handles_json"])
+        # A duplicate slot or a component-only text resolution cannot substitute
+        # for one unambiguous registered PART2 destination.
+        if (not route.get("record_id") or not route.get("source_handle") or route.get("end_count") != 1
+                or len(ends) != 1 or _registered(self.index, scope, ends[0]) is not peer
+                or len(arrivals) != 1 or sorted(handles) != sorted(links)
+                or any(self.routes[*scope, h] != [route] for h in handles)
+                or not _consistent_pairs(item, self.pairs, route, peer)):
+            return None
+        target, arrival = arrivals[0]
+        end = _ends(drawing.lines[target])[arrival]
+        if (self.index.at(scope, end) != [peer] or not peer.touches(target, arrival)
+                or binding.get("peer") and binding["peer"] != _location(peer)):
+            return None
+        ref = _parse_cross_label(route.get("lineno_raw") or "")
+        if not ref or ref["page_no"] or ref["page_name"]:
+            return None
+        # LINENO can point to another tap. In that case require its exact
+        # witnessed contact on the same walk, never a similarly numbered pin.
+        address = ref["handle"], ref["port_number"]
+        if address == (pin.owner[2], pin.number):
+            reference = "local"
+        elif address == (peer.owner[2], peer.number):
+            reference = "peer"
+        else:
+            if address[0] in (pin.owner[2], peer.owner[2]):
+                return None
+            anchor = _named_pin(self.index, scope, dict(terminal_handle=address[0], port_number=address[1]))
+            if not anchor or not any(
+                    anchor.touches(h, i) and math.dist(anchor.point, p) <= EXACT
+                    and self.index.at(scope, p) == [anchor]
+                    for h in links for i, p in enumerate(_ends(drawing.lines[h]))):
+                return None
+            reference = "branch"
+        return dict(status="verified", scope="physical_lead", proof="geometry_and_record", reference=reference,
+                    record_id=route["record_id"], source_handle=route["source_handle"], wire_handles=handles,
+                    departure=list(start), arrival_side=arrival, peer=_location(peer), path=drawing.path(links, target),
+                    electrical_union_eligible=False)
 
     def _trace(self, page, scope, route, handles, peer):
         """Validate the whole record, then admit only paths with drawn continuity."""
@@ -607,10 +782,11 @@ def trace_candidates(candidates, index, data, pairs, cross_page, *, primitives=(
     for item in candidates:
         try:
             result = evidence.check(item)
+            trace = dict(status="review", reason=result) if isinstance(result, str) else result
+            evidence.compare(item, trace)
         except (KeyError, ValueError, TypeError, IndexError, AttributeError, ArithmeticError):
             logging.getLogger(__name__).warning("Invalid contact for %s", item.get("port_id"), exc_info=True)
-            result = "trace_unavailable"
-        trace = dict(status="review", reason=result) if isinstance(result, str) else result
+            trace = dict(status="review", reason="trace_unavailable")
         b = item.get("pin_binding") or {}
         site = (item["file_id"], item["sheet_id"], item["insert_handle"], b.get("local_number"),
                 b.get("marker_handle"))
