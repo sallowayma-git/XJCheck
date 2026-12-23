@@ -1522,6 +1522,10 @@ def _is_terminal_strip_bridge_claim(pair: Pair) -> bool:
     # series bridge, not an independent competing wire.
     if evidence.get("strip_connection_jumper") is True:
         return True
+    # A wire between two strips that the port reader named uses an unknown side of
+    # each terminal, so it cannot compete with what is connected to the other side.
+    if evidence.get("terminal_side_unverified") is True:
+        return True
     # G7: a cross-strip wire that the terminal-strip tables corroborate is one
     # terminal-to-terminal connection, not an independent competing value.
     # An uncorroborated cross-strip link stays an ordinary pair.

@@ -515,6 +515,12 @@ def analyze_input_root(
                 audit_pages, audit_texts, audit_lines, primitive_segments,
                 superworks.connect_dots if superworks is not None else (), line_groups, pairs,
             )
+            from dwg_audit.audit.port_reader import read_unrecorded_sheets
+            network_pair_count = read_unrecorded_sheets(
+                audit_pages, audit_texts, audit_lines, primitive_segments, superworks, line_groups, pairs,
+            )
+            if network_pair_count:
+                logger.info("Port reader: %d pairs read on sheets without CAD connection records", network_pair_count)
             from dwg_audit.audit.recognition_coordinator import finalize_evidence
             pairs = finalize_evidence(pairs, shared_context)
             from dwg_audit.audit.native_component_nets import bind_component_nets

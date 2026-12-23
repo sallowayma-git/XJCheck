@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { checkCoverageTarget, coverageFilter, decisionPayload, initialCoverageQuery, itemName, machineItemLabel, leadGuidance, reviewQuestion, contactVersion } from "../src/lib/coverage.ts"
+import { checkCoverageTarget, coverageFilter, decisionPayload, initialCoverageQuery, itemName, machineItemLabel, leadGuidance, reviewQuestion, contactVersion, recognitionNotes } from "../src/lib/coverage.ts"
 
 test("overlapping missing-record views retain the agreement category and use the snapshot flags", () => {
   const hint = { category: "agreed", unanimous_without_records: false, unassigned_number: false }
@@ -136,4 +136,33 @@ test("model suggestions require an unanswered single segment in a current run", 
   item.lead_trace.geometry.wire_handles.pop()
   item.candidate_decision.version = "physical-contact-v2"
   assert.deepEqual(leadGuidance(item), [])
+})
+
+test("recognition results are described plainly and never as errors", () => {
+  const relation = (kind, id = "R1") => ({ id, kind, class: "audit_only" })
+  const rec = status => ({ kind: "native_block_pin", peer: "1n707", status })
+  assert.deepEqual(recognitionNotes({ relations: [relation("native_block_pin")], recognition: rec("corroborated") }),
+    ["对端 1n707，已由其他图页印证"])
+  assert.deepEqual(recognitionNotes({ relations: [], recognition: rec("uncorroborated") }),
+    ["图上读出对端 1n707，尚无其他图页印证"])
+  assert.deepEqual(recognitionNotes({ recognition: rec("other_partner") }),
+    ["图上读出对端 1n707，其他图页记录不同"])
+  assert.deepEqual(recognitionNotes({ relations: [relation("device_internal")] }), ["同一装置内部连接，不计入覆盖率"])
+  assert.deepEqual(recognitionNotes({ relations: [relation("no_external_connection")] }), ["未接外部线路"])
+})
+
+test("pair proofs and unnamed equipment are described", () => {
+  const notes = (kind, peer) => recognitionNotes({ relations: [{ id: "R1", kind, class: "audit_only", peer }] })
+  assert.deepEqual(notes("paired_on_sheet", "1ID7"), ["对端 1ID7，本图已有通过的配对"])
+  assert.deepEqual(notes("confirmed_elsewhere", "1ID7"), ["对端 1ID7，已由其他图页印证"])
+  assert.deepEqual(notes("drawn_pair", "1ID7"), ["对端 1ID7，图上连线与已有配对一致"])
+  assert.deepEqual(notes("unnamed_equipment"), ["连接的元件没有编号，不审计"])
+})
+
+test("earlier coverage records gain no recognition wording", () => {
+  assert.deepEqual(recognitionNotes({}), [])
+  assert.deepEqual(recognitionNotes({ relations: [
+    { id: "PSW1", kind: "wire_component_mapping", class: "project_relation" },
+    { id: "XDI:d3b8", kind: "device_internal", class: "audit_only" },
+  ] }), [])
 })

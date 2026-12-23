@@ -304,16 +304,25 @@ def _run_oda_worker_command(argv: list[str]) -> int | None:
 
 
 def _terminal_model_info() -> dict:
-    """Load both embedded networks and exercise the production scorer."""
-    from dwg_audit import _lead_weights, _terminal_weights, terminal_lead_ranker
+    """Load the embedded networks and exercise their production inference."""
+    import numpy as np
+
+    from dwg_audit import _lead_weights, _port_reader_weights, _terminal_weights, terminal_lead_ranker
+    from dwg_audit.audit.port_features import NEIGHBOUR_FEATURES, PORT_FEATURES, TEXT_FEATURES, padded_inputs
+    from dwg_audit.audit.port_reader import bundled_network
     from dwg_audit.terminal_label_ranker import bundled_model, score
 
     def probe(model, checksum):
         return dict(version=model["version"], sha256=checksum,
                     probe=score(model, [0.5] * len(model["features"])))
 
+    network = bundled_network()
+    names = network.read(padded_inputs([np.full((1, TEXT_FEATURES), .5)], [np.full(PORT_FEATURES, .5)],
+                                       [np.full((1, NEIGHBOUR_FEATURES), .5)]))[0]
     return dict(**probe(bundled_model(), _terminal_weights.SHA256),
-                lead=probe(terminal_lead_ranker.bundled_model(), _lead_weights.SHA256))
+                lead=probe(terminal_lead_ranker.bundled_model(), _lead_weights.SHA256),
+                port_reader=dict(version=network.version, sha256=_port_reader_weights.SHA256,
+                                 probe=float(names[0, 0])))
 
 
 def main() -> None:

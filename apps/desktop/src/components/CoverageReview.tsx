@@ -4,7 +4,7 @@ import { resolveSheetName } from "../lib/issueLocations"
 import {
   actionLabels, contactLabels, coordinateText, coverageLabels, initialCoverageQuery, itemName, reasonLabels,
   bindingLabels, contactRoleName, coverageFilter, machineItemLabel, machineLabels,
-  candidateViews, diagnostics, defaultReviewQuery, reviewReasons, contactVersion, leadGuidance, reviewQuestion,
+  candidateViews, diagnostics, defaultReviewQuery, reviewReasons, contactVersion, leadGuidance, reviewQuestion, recognitionNotes,
   type CoveragePage, type CoverageRun, type CoverageQuery, type CoverageDetail, type CoverageItem,
   type CoverageSheet, type Decision, type Alternative, type ContactRole,
 } from "../lib/coverage"
@@ -205,6 +205,7 @@ function Evidence({ item }: { item: CoverageItem }) {
     <section className="cov-evidence">
       <strong>{coverageLabels[item.coverage_status] ?? item.coverage_status} · {itemName(item)}</strong>
       <div>{item.file_id} / {item.sheet_id}　{coordinateText(item.coordinates)}</div>
+      {recognitionNotes(item).map(text => <div key={text}>{text}</div>)}
       <PinEvidence item={item} />
       {native && <div>
         原始快照 · {native.marker_observed ? "已找到图块触点" : "未找到独立触点标记"} · 原有配对 {native.pairs.length} 条
