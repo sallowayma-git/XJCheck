@@ -274,7 +274,8 @@ export type CoverageItem = {
   port_ids?: string[]
   reason_codes?: string[]
   sources?: string[]
-  relations?: { id: string; class: string }[]
+  relations?: { id: string; class: string; kind?: string }[]
+  recognition?: { kind: string; peer?: string; status: "corroborated" | "other_partner" | "uncorroborated" }
   native_evidence?: {
     marker_observed: boolean
     port_number: string | null
@@ -438,6 +439,23 @@ export function itemName(item: CoverageItem): string {
   const label = number ? "端口 " + number : item.definition || "无编号端口"
   const marker = native?.terminal_handle || (!item.marker_handle?.startsWith("discovered:") && item.marker_handle)
   return [label, item.insert_handle && "图块 " + item.insert_handle, marker && "标记 " + marker].filter(Boolean).join(" · ")
+}
+
+export function recognitionNotes(item: CoverageItem): string[] {
+  const notes: string[] = []
+  const found = (kind: string) => item.relations?.some(r => r.kind === kind)
+  const rec = item.recognition
+  if (rec?.peer) {
+    if (rec.status === "corroborated" && found("native_block_pin")) notes.push(`对端 ${rec.peer}，已由其他图页印证`)
+    if (rec.status === "uncorroborated") notes.push(`图上读出对端 ${rec.peer}，尚无其他图页印证`)
+    if (rec.status === "other_partner") notes.push(`图上读出对端 ${rec.peer}，其他图页记录不同`)
+  }
+  // XDI: links are the earlier SuperWORKS records; not all of them leave the coverage denominator.
+  if (item.relations?.some(r => r.kind === "device_internal" && !r.id.startsWith("XDI:"))) {
+    notes.push("同一装置内部连接，不计入覆盖率")
+  }
+  if (found("no_external_connection")) notes.push("未接外部线路")
+  return notes
 }
 
 export function coordinateText(points: number[][]): string {
