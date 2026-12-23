@@ -92,7 +92,6 @@ def test_printed_numbers_that_are_partial_or_tied(texts, expected):
 
 @pytest.mark.parametrize("pairs, note", [
     ([], "uncorroborated"),
-    ([_pair("KK-1", "1n101", sheet="S1")], "uncorroborated"),
     ([_pair("KK-1", "other")], "other_partner"),
 ])
 def test_without_corroboration_on_another_sheet_status_stays(pairs, note):
@@ -102,18 +101,28 @@ def test_without_corroboration_on_another_sheet_status_stays(pairs, note):
     assert ports["T"]["recognition"]["status"] == note
 
 
+def test_same_sheet_pair_does_not_corroborate_a_block_pin_but_proves_the_drawn_pair():
+    _, ports, _ = _build([_terminal()], blocks=[_block()], pairs=[_pair("KK-1", "1n101", sheet="S1")])
+
+    assert "recognition" not in ports["T"]
+    assert ports["T"]["relations"][-1]["kind"] == "drawn_pair"
+
+
 def test_range_name_matches_its_members():
     assert _status([_terminal()], blocks=[_block()], pairs=[_pair("KK-1", "1n100~102")]) == "project_relation"
     assert _status([_terminal()], blocks=[_block()], pairs=[_pair("KK-1", "1n1~102")]) == "connected_unresolved"
 
 
-def test_branch_to_a_second_end_refuses_but_a_bare_crossing_does_not_connect():
+def test_branch_to_a_second_end_limits_the_wires_but_a_bare_crossing_does_not_connect():
     pairs = [_pair("KK-1", "1n101")]
     other = _port("O", "W2", (15, 15), side=1)
     branch = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (15, 10), (15, 15))]
     crossing = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (15, 5), (15, 15))]
 
-    assert _status([_terminal(), other], branch, blocks=[_block()], pairs=pairs) == "connected_unresolved"
+    _, ports, rows = _build([_terminal(), other], branch, blocks=[_block()], pairs=pairs)
+    assert ports["T"]["relations"][-1]["kind"] == "drawn_pair"
+    assert rows["W1"]["coverage_status"] == "project_relation"
+    assert rows["W2"]["coverage_status"] != "project_relation"
     assert _status([_terminal(), other], crossing, blocks=[_block()], pairs=pairs) == "project_relation"
 
 
@@ -239,4 +248,248 @@ def test_sparse_superworks_is_accepted():
     artifacts.superworks = None
 
     assert build_physical_coverage(artifacts).summary["native_block_recognition"] == {
-        "device_internal": {}, "native_block_pin": {}, "no_external_connection": {}}
+        "confirmed_elsewhere": {}, "device_internal": {}, "drawn_pair": {}, "native_block_pin": {},
+        "no_external_connection": {}, "paired_on_sheet": {}, "unnamed_equipment": {}}
+
+
+def _local(left="1n101", right="far", *, at=(10, 16), name="m", sheet="S1", **kwargs):
+    pair = _pair(left, right, sheet=sheet, name=name, **kwargs)
+    pair.left_coord_x, pair.left_coord_y = at
+    return pair
+
+
+def test_passed_pair_printed_beside_the_port_resolves_it():
+    result, ports, wires = _build([_terminal()], pairs=[_local()])
+
+    assert ports["T"]["relations"] == [{"class": "project_relation", "kind": "paired_on_sheet", "id": "m",
+                                        "status": "pass", "peer": "far", "sheet_id": "S1"}]
+    assert ports["T"]["coverage_status"] == wires["W1"]["coverage_status"] == "project_relation"
+    assert result.summary["native_block_recognition"]["paired_on_sheet"] == {"ports": 1, "wires": 1}
+
+
+def test_paired_on_sheet_takes_the_nearest_pair_and_works_without_a_walkable_net():
+    pairs = [_local(name="a", right="x", at=(10, 18)), _local(name="b", right="y", at=(10, 12))]
+    _, ports, _ = _build([_terminal()], pairs=pairs)
+    assert ports["T"]["relations"][-1]["id"] == "b"
+
+    wires = [_wire(f"W{i + 1}", (10 + i, 10), (11 + i, 10)) for i in range(401)]
+    assert _status([_terminal()], wires, pairs=[_local()]) == "project_relation"
+
+
+@pytest.mark.parametrize("ports, pairs", [
+    ([_terminal()], [_local(at=(10, 23))]),  # too far
+    ([_terminal()], [_local(sheet="S2")]),
+])
+def test_paired_on_sheet_refuses(ports, pairs):
+    assert _status(ports, pairs=pairs) == "connected_unresolved"
+
+
+@pytest.mark.parametrize("y", [15, 22])  # same name: nearer, tied
+def test_paired_on_sheet_is_blocked_only_by_a_contacted_rival(y):
+    ports = [_terminal(), _terminal("O", "W2", (10, y))]
+    drawn = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (10, y), (5, y))]
+
+    assert _status(ports, drawn, pairs=[_local()]) == "connected_unresolved"
+    assert _status(ports, pairs=[_local()]) == "project_relation"  # W2 is not drawn: no observed contact
+
+
+def _review(left="1n101", right="XD9"):
+    return _pair(left, right, sheet="S1", name="r", status="review",
+                 evidence={"superworks": {"left": {"port_ids": ["T"], "value": left}}})
+
+
+def test_pair_contradicting_the_review_pair_is_refused():
+    assert _status([_terminal()], pairs=[_local(), _review()]) == "review_only"
+    assert _status([_terminal()], pairs=[_local(right="XD9"), _review()]) == "project_relation"
+
+
+def test_review_pair_confirmed_on_another_sheet():
+    pairs = [_review(), _pair("XD9", "1n101", sheet="S3", name="c"), _pair("1n101", "XD9", name="b")]
+    _, ports, wires = _build([_terminal()], pairs=pairs)
+
+    assert ports["T"]["relations"][-1] == {"class": "project_relation", "kind": "confirmed_elsewhere", "id": "b",
+                                           "status": "pass", "peer": "XD9", "sheet_id": "S2"}
+    assert ports["T"]["coverage_status"] == wires["W1"]["coverage_status"] == "project_relation"
+
+
+@pytest.mark.parametrize("other", [_pair("1n101", "XD8"), _pair("1n101", "XD9", sheet="S1", name="s")])
+def test_review_pair_needs_the_same_two_ends_on_another_sheet(other):
+    _, ports, _ = _build([_terminal()], pairs=[_review(), other])
+
+    assert all(r["kind"] != "confirmed_elsewhere" for r in ports["T"]["relations"] if "kind" in r)
+    assert ports["T"]["coverage_status"] != "project_relation"
+
+
+@pytest.mark.parametrize("printed", ["@ 1-42TD26", "1-42TD26 @", "* 1-42TD26", "1-42TD-26"])
+def test_sheet_markers_and_letter_digit_hyphens_do_not_distinguish_names(printed):
+    terminal = _terminal(identity="1-42TD26")
+    assert _status([terminal], pairs=[_local(printed)]) == "project_relation"
+    assert _status([terminal], pairs=[_local("142TD26")]) == "connected_unresolved"
+
+
+def test_element_pin_stays_internal_on_a_large_or_loose_net():
+    ports, wires = _chain(9)
+    _, rows, lines = _build(ports, wires)
+    assert rows["E"]["relations"][0]["id"].startswith("XDN:")
+    assert rows["T"]["coverage_status"] == "connected_unresolved"
+    assert lines["W9"]["coverage_status"] == "audit_only"
+
+    loose = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (15, 10), (15, 15))]
+    result, rows, lines = _build([_terminal(), _element()], loose)
+    assert rows["E"]["coverage_status"] == "audit_only"
+    assert result.summary["ports"]["excluded_internal"] == 1
+    assert lines["W1"]["coverage_status"] == "connected_unresolved"
+
+
+def test_element_pin_refuses_another_owner_or_a_contradiction():
+    other = [_terminal(), _element(identity="2n5"), _terminal("O", "W1", (15, 10), identity="2n1", label="2n")]
+    review = _pair("1n7", "XD9", sheet="S1", name="r", status="review",
+                   evidence={"superworks": {"left": {"port_ids": ["E"], "value": "1n7"}}})
+
+    assert _build(other)[1]["E"]["coverage_status"] == "connected_unresolved"
+    assert _build([_terminal(), _element()], pairs=[review])[1]["E"]["coverage_status"] == "review_only"
+
+
+def test_element_pin_is_internal_whatever_its_net_reaches_but_the_terminal_is_not():
+    ports = [_terminal(), _element(), _terminal("O", "W1", (15, 10), identity="2n1", label="2n")]
+    _, rows, lines = _build(ports)
+    assert rows["E"]["relations"][0]["kind"] == "device_internal"
+    assert rows["T"]["coverage_status"] == lines["W1"]["coverage_status"] == "connected_unresolved"
+
+    wires = [_wire(f"W{i + 1}", (10 + i, 10), (11 + i, 10)) for i in range(401)]  # too large to walk
+    _, rows, lines = _build([_terminal(), _element(point=(11, 10))], wires)
+    assert rows["E"]["coverage_status"] == "audit_only"
+    assert rows["T"]["coverage_status"] == lines["W1"]["coverage_status"] == "connected_unresolved"
+
+
+def _far(name="O", wire="W1", point=(20, 10), identity="far"):
+    return _port(name, wire, point, identity=identity, side=1)
+
+
+def test_drawn_pair_resolves_port_and_closed_net():
+    result, ports, wires = _build([_terminal(), _far()], pairs=[_pair("far", "1n101")])
+
+    assert ports["T"]["relations"] == [{"class": "project_relation", "kind": "drawn_pair", "id": "p",
+                                        "status": "pass", "peer": "far", "sheet_id": "S2"}]
+    assert wires["W1"]["coverage_status"] == "project_relation"
+    assert result.summary["native_block_recognition"]["drawn_pair"]["ports"] >= 1
+
+
+def test_drawn_pair_refuses_another_partner_or_a_contradiction_and_keeps_to_its_own_wire():
+    assert _status([_terminal(), _far()], pairs=[_pair("1n101", "XD8")]) == "connected_unresolved"
+    assert _status([_terminal(), _far()], pairs=[_pair("1n101", "far"), _review()]) == "review_only"
+
+    wires = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (15, 10), (15, 15))]
+    _, ports, rows = _build([_terminal(), _far(), _far("P", "W2", (15, 15), "far2")], wires,
+                            pairs=[_pair("1n101", "far")])
+    assert ports["T"]["coverage_status"] == rows["W1"]["coverage_status"] == "project_relation"
+    assert rows["W2"]["coverage_status"] != "project_relation"
+
+
+def _named_by_label(label):
+    reference = _terminal("O", "W2", (50, 50), identity="1-1n101", label="1-1n")
+    return [_terminal(identity=None, label=label), reference]
+
+
+def test_terminal_label_with_a_known_device_prefix_is_its_identity():
+    assert _status(_named_by_label("1-1n508"), pairs=[_local("1-1n508")]) == "project_relation"
+
+
+@pytest.mark.parametrize("label", ["9-9n508", "1-1nA", "1-1n5-8"])  # unknown prefix, no digits, extra text
+def test_terminal_label_without_the_known_shape_gives_no_identity(label):
+    assert _status(_named_by_label(label), pairs=[_local(label)]) == "connected_unresolved"
+
+
+def test_element_without_a_name_and_the_terminal_reaching_it_are_unnamed_equipment():
+    result, ports, wires = _build([_terminal(), _element(label="")])
+
+    assert [p["relations"][0]["kind"] for p in ports.values()] == ["unnamed_equipment"] * 2
+    assert ports["T"]["relations"][0]["id"].startswith("XUE:")
+    assert wires["W1"]["coverage_status"] == "audit_only"
+    assert result.summary["ports"]["eligible_observed"] == 2
+    assert result.summary["ports"]["excluded_internal"] == 0
+
+
+def test_unnamed_equipment_refuses_names_extra_terminals_and_loose_nets():
+    assert _status([_terminal(), _element(label="CT")]) == "connected_unresolved"
+    named = _terminal("N", point=(15, 10), identity="1n102")
+    assert _status([_terminal(), _element(label=""), named]) == "connected_unresolved"
+    loose = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (15, 10), (15, 15))]
+    _, ports, _ = _build([_terminal(), _element(label="")], loose)
+    assert (ports["T"]["coverage_status"], ports["E"]["coverage_status"]) == ("connected_unresolved", "audit_only")
+
+
+def test_ground_is_unnamed_equipment_even_with_a_name_unless_contradicted():
+    ground = _port("T", "W1", (10, 10), identity="GND1", category="接地", label="PE")
+    review = _review("GND1")
+
+    assert _status([ground]) == "audit_only"
+    assert _status([ground], pairs=[review]) == "review_only"
+
+
+_PAIRED_SIDE = _pair("1n101", "far", sheet="S1", name="x",
+                     evidence={"superworks": {"left": {"port_ids": ["P"], "value": "1n101"}}})
+
+
+def _two_sided(identity="1n101", *, extra=(), blocks=(), pairs=()):
+    """One device terminal symbol: P is paired on W1, T leads along W2."""
+    paired = _terminal("P", identity="1n101")
+    inner = _terminal(wire="W2", point=(10, 20), identity=identity)
+    inner.instance_path, inner.insert_handle, inner.marker_handle = "/P", "P", "M2"
+    wires = [_wire("W1", (10, 10), (20, 10)), _wire("W2", (10, 20), (20, 20))]
+    _, ports, rows = _build([paired, inner, *extra], wires, blocks=blocks, pairs=[_PAIRED_SIDE, *pairs])
+    assert ports["P"]["coverage_status"] == "project_relation"
+    return ports, rows
+
+
+def test_other_side_of_a_paired_device_terminal_is_internal_and_keeps_its_wire():
+    ports, rows = _two_sided()
+
+    assert ports["T"]["coverage_status"] == "audit_only"
+    assert [r["kind"] for r in ports["T"]["relations"]] == ["device_internal"]
+    assert ports["T"]["relations"][0]["id"].startswith("XDN:")
+    assert rows["W2"]["coverage_status"] == "connected_unresolved"
+    assert all(r.get("kind") != "device_internal" for r in rows["W2"]["relations"])
+
+
+@pytest.mark.parametrize("case", [
+    {"identity": "1n102"},
+    {"extra": [_port("O", "W2", (20, 20), identity="XD-1", category="端子", side=1)]},
+    {"extra": [_terminal("O", "W2", (20, 20), identity="2n5", label="2n", side=1)]},
+    {"blocks": [_block(pins=(((20, 20), "1"),))]},
+])
+def test_other_side_rule_refuses_another_identity_a_terminal_elsewhere_or_a_foreign_pin(case):
+    ports, _ = _two_sided(**case)
+
+    assert ports["T"]["coverage_status"] == "connected_unresolved"
+
+
+def test_other_side_rule_refuses_a_net_too_large_to_walk(monkeypatch):
+    monkeypatch.setattr("dwg_audit.audit.native_block_recognition._MAX_WALK", 0)
+
+    assert _two_sided()[0]["T"]["coverage_status"] == "connected_unresolved"
+
+
+def test_other_side_rule_refuses_a_contradicting_review_pair():
+    ports, _ = _two_sided(pairs=[_review()])
+
+    assert ports["T"]["coverage_status"] == "review_only"
+
+
+def test_label_that_is_a_known_device_prefix_is_not_an_identity():
+    ports = _named_by_label("1-1n2")
+    carrier = _terminal("C", "W3", (70, 70), identity="1-1n2101", label="1-1n2")
+
+    assert _status(ports, pairs=[_local("1-1n2")]) == "project_relation"  # only 1-1n is known: a full name
+    assert _status([*ports, carrier], pairs=[_local("1-1n2")]) == "connected_unresolved"
+
+
+def test_drawn_pair_drops_the_uncorroborated_pin_note():
+    alone, ports, _ = _build([_terminal()], blocks=[_block()])
+    assert ports["T"]["recognition"]["status"] == "uncorroborated"
+
+    proven, ports, _ = _build([_terminal()], blocks=[_block()], pairs=[_pair("KK-1", "1n101", sheet="S1")])
+    assert ports["T"]["relations"][-1]["kind"] == "drawn_pair"
+    assert "recognition" not in ports["T"]
+    assert alone.summary["native_block_recognition"]["native_block_pin"] == {"uncorroborated": 1}
+    assert proven.summary["native_block_recognition"]["native_block_pin"] == {}

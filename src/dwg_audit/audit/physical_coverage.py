@@ -596,10 +596,12 @@ def build_physical_coverage(artifacts, *, config=None, page_classifications=None
                         primitives=artifacts.primitive_segments, texts=getattr(artifacts, "texts", ()),
                         pages=artifacts.scan.pages)
     from dwg_audit.audit.native_block_recognition import recognize_native_blocks
+    xy = lambda x, y: None if x is None or y is None else (x, y)
     recognized = recognize_native_blocks(
         physical_ports, wires, superworks=sw, texts=getattr(artifacts, "texts", ()),
         relations=[{"pair_id": p.pair_id, "sheet_id": p.sheet_id, "left": p.left_value, "right": p.right_value,
-                    "status": p.status, "project": _relation_class(p) == "project_relation"}
+                    "status": p.status, "project": _relation_class(p) == "project_relation", "file_id": p.file_id,
+                    "left_xy": xy(p.left_coord_x, p.left_coord_y), "right_xy": xy(p.right_coord_x, p.right_coord_y)}
                    for p in artifacts.pairs if p.status != "discard"])
     observation_kinds = {"ports": physical_ports, "wires": wires}
     page_rows = defaultdict(lambda: defaultdict(Counter))

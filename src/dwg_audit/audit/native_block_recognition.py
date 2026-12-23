@@ -1,11 +1,16 @@
 """Name the far end of still-unresolved ports from native SuperWORKS metadata.
 
 ``build_physical_coverage`` leaves many contacted ports unresolved although the drawing already names what sits at
-the other end of their wire: an unregistered SYMB2 block carries a label and numbered TERMPOINTs. This module walks
-the drawn CONNECT net from each such port and applies three rules:
+the other end of their wire: an unregistered SYMB2 block carries a label and numbered TERMPOINTs, and project pairs
+already name many ends. For each such port the first rule that holds wins:
 
+- ``paired_on_sheet``: a passed pair of the same sheet prints this port's name right beside it;
+- ``confirmed_elsewhere``: a passed pair on ANOTHER sheet names the two ends of this port's review pair;
 - ``native_block_pin``: the only far end is a block pin, and a passed pair on ANOTHER sheet names the same two ends;
-- ``device_internal``: every end of a small closed net belongs to one device;
+- ``drawn_pair``: the drawn net reaches an end that a passed project pair joins to this port's name;
+- ``device_internal``: an element labelled with its device, or every end of a small closed net belongs to one
+  device, or the inner side of a device terminal whose outer side is paired;
+- ``unnamed_equipment``: the port is, or its closed net only reaches, a ground or an element drawn without any name;
 - ``no_external_connection``: a device terminal's wire is a short stub that no other sheet refers to.
 
 It only adds coverage relations to unresolved port and wire rows. Pairs, issues, candidates and decided ports are
@@ -37,8 +42,13 @@ _MAX_INTERNAL_WIRES = 8
 _STUB_FACTOR = 3.0
 _LABEL_REACH = 9.0
 _RANGE_LIMIT = 40
+_PAIR_REACH = 12.0
+_GROUND = "接地"
+_TERMINAL = "端子"
 _PRINTED = re.compile(r"\d{1,2}")
 _RANGE = re.compile(r"(.*?)(\d+)~(\d+)")
+_MARKERS = re.compile(r"^[@&*\s]+|[@&*\s]+$")
+_HYPHEN = re.compile(r"(?<=[a-z])-(?=\d)")
 
 
 @dataclass(slots=True)
@@ -89,8 +99,11 @@ def _segment_cells(a, b):
 
 
 def _names(value):
-    """A terminal name and, for a short range such as ``4Q1D28~32``, its members."""
-    value = str(value or "").strip().casefold()
+    """A terminal name and, for a short range such as ``4Q1D28~32``, its members.
+
+    Sheet markers around the name and a hyphen between a letter and a digit do not distinguish names.
+    """
+    value = _HYPHEN.sub("", _MARKERS.sub("", str(value or "").casefold()))
     if not value:
         return frozenset()
     names, match = {value}, _RANGE.fullmatch(value)
@@ -110,16 +123,24 @@ def _sw_index(superworks):
         "record_id", "file_id", "category", "label", "endpoint_identity", "start_x", "start_y", "end_x", "end_y")}
         for port in getattr(superworks, "ports", ())]
     native += [port for part in getattr(superworks, "part_instances", ()) for port in getattr(part, "ports", ())]
+    # A label may already be the full terminal name ("1-1n508") where no separate pin text is printed.
+    prefixes = {str(label).casefold() for port in native if port.get("category") == DEVICE_CATEGORY
+                and port.get("endpoint_identity") for label, resolved in [label_of(port)] if resolved and label
+                and str(label).casefold() != str(port["endpoint_identity"]).casefold()}
     facts, devices = {}, defaultdict(set)
     for port in native:
         label, resolved = label_of(port)
+        identity = str(port.get("endpoint_identity") or "").strip()
+        full_name = bool(not identity and resolved and label and port.get("category") == DEVICE_CATEGORY
+                         and label.casefold() not in prefixes and any(
+            re.fullmatch(re.escape(prefix) + r"[a-z]*\d+", label.casefold()) for prefix in prefixes))
         ends = [port.get(name) for name in ("start_x", "start_y", "end_x", "end_y")]
         facts[port.get("record_id")] = {
-            "category": port.get("category") or "", "identity": str(port.get("endpoint_identity") or "").strip(),
+            "category": port.get("category") or "", "identity": label if full_name else identity,
             "label": label if resolved else "",
             "length": math.dist(ends[:2], ends[2:]) if all(v is not None for v in ends) else 0.0,
         }
-        if resolved and label and port.get("category") == DEVICE_CATEGORY:
+        if resolved and label and not full_name and port.get("category") == DEVICE_CATEGORY:
             devices[port.get("file_id")].add(label.casefold())
     return facts, devices
 
@@ -252,7 +273,11 @@ def _wire_points(row):
 class _Sheet:
     """The drawn CONNECT net of one sheet, split once into connected components."""
 
-    def __init__(self, ports, wires, blocks, texts):
+    def __init__(self, ports, wires, blocks, texts, facts):
+        self.named = defaultdict(list)
+        for port in ports:
+            for name in _names(_identity(port, facts)):
+                self.named[name].append(port)
         self.wires = sorted((w for w in wires if _wire_points(w)), key=lambda w: (str(w["handle"]), str(w["wire_id"])))
         points = [_wire_points(w) for w in self.wires]
         by_line = {w.get("line_id"): i for i, w in enumerate(self.wires) if w.get("line_id")}
@@ -367,18 +392,103 @@ class _Pairs:
         return False
 
 
+def _reach(port, point):
+    return min((math.dist(c[:2], point) for c in port.get("coordinates") or ()), default=math.inf)
+
+
+def _proven(kind, pair_id, peer, sheet_id):
+    return {"class": "project_relation", "kind": kind, "id": pair_id, "status": "pass", "peer": peer,
+            "sheet_id": sheet_id}
+
+
+def _paired_on_sheet(sheet, port, identity, pairs):
+    """The nearest passed pair of this sheet that prints this port's name beside this very port."""
+    names, found = _names(identity), []
+    rivals = [other for name in names for other in sheet.named.get(name, ())
+              if other["port_id"] != port["port_id"] and other.get("contact_observed")]
+    for name in names:
+        for sheet_id, pair_id, project, _ in pairs.by_name.get(name, ()):
+            row = pairs.by_id[pair_id]
+            if (not project or row.get("status") != "pass" or sheet_id != str(port["sheet_id"])
+                    or row.get("file_id") != port["file_id"]):
+                continue
+            for side, other in (("left", "right"), ("right", "left")):
+                point, peer = row.get(f"{side}_xy"), str(row[other] or "").strip()
+                if not (point and peer and _names(row[side]) & names):
+                    continue
+                distance = _reach(port, point)
+                if (distance <= _PAIR_REACH
+                        and not any(_reach(rival, point) <= distance + _TIE_TOL for rival in rivals)
+                        and not pairs.contradicted(port, identity, peer)):
+                    found.append((distance, str(pair_id), peer, sheet_id))
+    return _proven("paired_on_sheet", *min(found)[1:]) if found else None
+
+
+def _confirmed_elsewhere(port, identity, pairs):
+    """A review pair of this port whose two ends a passed pair on another sheet also names."""
+    names, found = _names(identity), []
+    for relation in port["relations"]:
+        row = pairs.by_id.get(relation.get("id")) if relation.get("class") == "review_only" else None
+        if not row:
+            continue
+        for side, other in (("left", "right"), ("right", "left")):
+            peer = str(row[other] or "").strip()
+            if relation.get("side") not in (None, "", side) or not (peer and _names(row[side]) & names):
+                continue
+            matches = [(sheet_id, pair_id, peer) for sheet_id, pair_id, project, others
+                       in pairs.elsewhere(peer, port["sheet_id"])
+                       if project and others & names and pairs.by_id[pair_id].get("status") == "pass"]
+            if matches and not pairs.contradicted(port, identity, peer):
+                found += matches
+    if not found:
+        return None
+    sheet_id, pair_id, peer = min(found)
+    return _proven("confirmed_elsewhere", pair_id, peer, sheet_id)
+
+
+def _drawn_pair(port, identity, far_names, pairs):
+    """A far end of the drawn net that a passed project pair, on any sheet, joins to this very name."""
+    names, found = _names(identity), []
+    for peer in far_names:
+        for name in _names(peer) - names:
+            found += [(sheet_id, pair_id, peer) for sheet_id, pair_id, project, others in pairs.by_name.get(name, ())
+                      if project and others & names and pairs.by_id[pair_id].get("status") == "pass"]
+    found = [entry for entry in sorted(found) if not pairs.contradicted(port, identity, entry[2])]
+    return _proven("drawn_pair", found[0][1], found[0][2], found[0][0]) if found else None
+
+
+def _bare(port, facts):
+    """A ground, or an element drawn without any name: nothing on any sheet could be matched to it."""
+    native = _facts_of(port, facts)
+    if not native:
+        return False
+    if native["category"] == _GROUND:
+        return True
+    return native["category"] in INTERNAL_CATEGORIES and not native["label"] and not _identity(port, facts)
+
+
+def _internal(sheet, port, native, net):
+    wires = [str(sheet.wires[i]["handle"]) for i in net.wires] if net else []
+    return {"class": "audit_only", "kind": "device_internal", "device_label": native["label"],
+            "id": _stable_id("XDN:", port["file_id"], port["sheet_id"], sorted(wires) or port["port_id"])}
+
+
 def _decide(sheet, port, pairs, facts, devices):
     """(relation, target wire indexes, recognition note) for one unresolved port, judged on the unchanged rows."""
-    net = sheet.walk(port)
-    if net is None:
-        return None, (), None
-    insert = port.get("insert_handle")
-    far_ports = [other for key, other in net.ports.items()
-                 if key != port["port_id"] and (insert is None or other.get("insert_handle") != insert)]
-    far_pins = [pin for _, pin in sorted(net.pins.items())
-                if insert is None or pin.block.get("insert_handle") != insert]
     own = {i for i in sheet.contacts[port["port_id"]] if i is not None}
     identity, native = _identity(port, facts), _facts_of(port, facts)
+    relation = identity and (_paired_on_sheet(sheet, port, identity, pairs)
+                             or _confirmed_elsewhere(port, identity, pairs))
+    if relation:
+        return relation, own, None
+
+    net, note, far_ports, far_pins = sheet.walk(port), None, [], []
+    if net is not None:
+        insert = port.get("insert_handle")
+        far_ports = [other for key, other in net.ports.items()
+                     if key != port["port_id"] and (insert is None or other.get("insert_handle") != insert)]
+        far_pins = [pin for _, pin in sorted(net.pins.items())
+                    if insert is None or pin.block.get("insert_handle") != insert]
 
     if identity and not far_ports and len(far_pins) == 1:
         [pin] = far_pins
@@ -394,35 +504,64 @@ def _decide(sheet, port, pairs, facts, devices):
                     "block_handle": pin.block.get("insert_handle"), "block_name": pin.block.get("block_name"),
                     "printed_number": pin.printed, "termpoint_number": pin.number,
                     "number_source": "printed" if pin.printed else "termpoint"}
-            if not matches:
-                return None, (), note
-            sheet_id, pair_id = matches[0]
-            relation = {"class": "project_relation", "kind": "native_block_pin", "id": pair_id, "status": "pass",
-                        "peer": peer, "sheet_id": sheet_id}
-            return relation, own if net.loose else net.wires, note
+            if matches:
+                sheet_id, pair_id = matches[0]
+                return _proven("native_block_pin", pair_id, peer, sheet_id), own if net.loose else net.wires, note
+
+    if identity and net is not None:
+        far_names = [name for name in (_identity(other, facts) for other in far_ports) if name]
+        far_names += [f"{_pin_label(pin)}-{pin.used}" for pin in far_pins if _pin_label(pin) and pin.used]
+        relation = _drawn_pair(port, identity, far_names, pairs)
+        if relation:
+            closed = not net.loose and len(far_ports) + len(far_pins) == 1
+            return relation, net.wires if closed else own, note if note and note["status"] == "other_partner" else None
 
     owner = _port_owner(port, facts, devices)
-    far_owners = [_port_owner(other, facts, devices) for other in far_ports] + [
-        _pin_label(pin).casefold() for pin in far_pins]
-    if (owner and far_owners and all(value == owner for value in far_owners)
-            and (far_pins or any((_facts_of(p, facts) or {}).get("category") in INTERNAL_CATEGORIES
-                                 for p in (port, *far_ports)))
-            and len(net.wires) < _MAX_INTERNAL_WIRES and not net.loose
-            and not any(p["coverage_status"] == "project_relation" for p in net.ports.values())
-            and not pairs.contradicted(port, identity)):
-        relation = {"class": "audit_only", "kind": "device_internal", "device_label": native["label"],
-                    "id": _stable_id("XDN:", port["file_id"], port["sheet_id"],
-                                     sorted(str(sheet.wires[i]["handle"]) for i in net.wires))}
-        return relation, net.wires, None
+    one_device = False
+    if net is not None:
+        far_owners = [_port_owner(other, facts, devices) for other in far_ports] + [
+            _pin_label(pin).casefold() for pin in far_pins]
+        one_device = bool(owner and far_owners) and all(value == owner for value in far_owners)
+        if (one_device and native["category"] == DEVICE_CATEGORY
+                and (far_pins or any((_facts_of(p, facts) or {}).get("category") in INTERNAL_CATEGORIES
+                                     for p in (port, *far_ports)))
+                and len(net.wires) < _MAX_INTERNAL_WIRES and not net.loose
+                and not any(p["coverage_status"] == "project_relation" for p in net.ports.values())
+                and not pairs.contradicted(port, identity)):
+            return _internal(sheet, port, native, net), net.wires, note
+    # An element labelled with its device sits inside it, whatever its wire does; the wire needs a closed net.
+    if owner and native["category"] in INTERNAL_CATEGORIES and not pairs.contradicted(port, identity):
+        return _internal(sheet, port, native, net), net.wires if one_device and not net.loose else (), note
 
-    if (native and native["category"] == DEVICE_CATEGORY and identity and set(net.ports) == {port["port_id"]}
+    # A device terminal has one outer side: once that is paired, the other side of the same symbol leads inside.
+    if (native and native["category"] == DEVICE_CATEGORY and identity and port.get("insert_handle")
+            and (net is not None or not own)  # own wires without a net: too large to judge
+            and any(other.get("insert_handle") == port["insert_handle"] and other["coverage_status"] == "project_relation"
+                    and other["port_id"] != port["port_id"] for name in _names(identity) for other in sheet.named[name])
+            and not any(fact and (fact["category"] == _TERMINAL or fact["category"] == DEVICE_CATEGORY
+                                  and fact["label"].casefold() != native["label"].casefold())
+                        for fact in (_facts_of(other, facts) for other in far_ports))
+            and all(_pin_label(pin).casefold() in ("", native["label"].casefold()) for pin in far_pins)
+            and not pairs.contradicted(port, identity)):
+        return _internal(sheet, port, native, net), (), note
+
+    unnamed = _bare(port, facts) or bool(
+        identity and net is not None and not net.loose and far_ports and not far_pins
+        and all(_bare(other, facts) for other in far_ports))
+    if unnamed and not (identity and pairs.contradicted(port, identity)):
+        relation = {"class": "audit_only", "kind": "unnamed_equipment",
+                    "id": _stable_id("XUE:", port["file_id"], port["sheet_id"], port["port_id"])}
+        return relation, own, note
+
+    if (net is not None and native and native["category"] == DEVICE_CATEGORY and identity
+            and set(net.ports) == {port["port_id"]}
             and not net.pins and len(net.wires) == 1 and sheet.contacts[port["port_id"]] == set(net.wires)
             and math.dist(*_wire_points(sheet.wires[net.wires[0]])) <= _STUB_FACTOR * native["length"]
             and not pairs.elsewhere(identity, port["sheet_id"]) and not pairs.contradicted(port, identity)):
         relation = {"class": "audit_only", "kind": "no_external_connection",
                     "id": _stable_id("XNE:", port["file_id"], port["sheet_id"], port["port_id"])}
         return relation, net.wires, None
-    return None, (), None
+    return None, (), note
 
 
 def _resolve(row, relation, classify, reason):
@@ -434,10 +573,11 @@ def _resolve(row, relation, classify, reason):
 
 
 def recognize_native_blocks(ports, wires, *, superworks, texts, relations) -> dict:
-    """Apply the three rules to the unresolved port and wire rows, in place.
+    """Apply the rules to the unresolved port and wire rows, in place.
 
     relations: {pair_id, sheet_id, left, right, status, project} of every non-discard pair; ``project`` marks
-    the production project relations. Returns the device-internal ids (excluded from the coverage denominator)
+    the production project relations. ``file_id``, ``left_xy`` and ``right_xy`` (where the two names are printed)
+    are needed by ``paired_on_sheet`` only. Returns the device-internal ids (excluded from the coverage denominator)
     and counts for the summary.
     """
     from dwg_audit.audit.physical_coverage import _classification
@@ -457,7 +597,8 @@ def recognize_native_blocks(ports, wires, *, superworks, texts, relations) -> di
 
     facts, devices = _sw_index(superworks)
     pairs = _Pairs(relations)
-    sheets = {key: _Sheet(sheet_ports[key], sheet_wires[key], blocks[key], sheet_texts[key]) for key in scopes}
+    sheets = {key: _Sheet(sheet_ports[key], sheet_wires[key], blocks[key], sheet_texts[key], facts)
+              for key in scopes}
     decisions = []
     for port in todo:
         sheet = sheets[scope(port)]
@@ -466,7 +607,10 @@ def recognize_native_blocks(ports, wires, *, superworks, texts, relations) -> di
         if relation or note:
             decisions.append((port, relation, targets, note))
 
-    counts = {kind: Counter() for kind in ("native_block_pin", "device_internal", "no_external_connection")}
+    counts = {kind: Counter() for kind in (
+        "paired_on_sheet", "confirmed_elsewhere", "native_block_pin", "drawn_pair", "device_internal",
+        "unnamed_equipment",
+        "no_external_connection")}
     internal_ids, changed = set(), {}
     for port, relation, targets, note in decisions:
         if note:
