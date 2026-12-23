@@ -1,6 +1,6 @@
 [package]
 name = "dwg_audit_desktop"
-version = "0.3.1"
+version = "0.4.0"
 description = "Local desktop shell for DWG cross-page verification"
 authors = ["OpenAI Codex"]
 edition = "2021"
