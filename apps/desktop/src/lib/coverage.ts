@@ -274,7 +274,7 @@ export type CoverageItem = {
   port_ids?: string[]
   reason_codes?: string[]
   sources?: string[]
-  relations?: { id: string; class: string; kind?: string }[]
+  relations?: { id: string; class: string; kind?: string; peer?: string }[]
   recognition?: { kind: string; peer?: string; status: "corroborated" | "other_partner" | "uncorroborated" }
   native_evidence?: {
     marker_observed: boolean
@@ -450,10 +450,15 @@ export function recognitionNotes(item: CoverageItem): string[] {
     if (rec.status === "uncorroborated") notes.push(`图上读出对端 ${rec.peer}，尚无其他图页印证`)
     if (rec.status === "other_partner") notes.push(`图上读出对端 ${rec.peer}，其他图页记录不同`)
   }
+  for (const [kind, proof] of [["paired_on_sheet", "本图已有通过的配对"], ["confirmed_elsewhere", "已由其他图页印证"], ["drawn_pair", "图上连线与已有配对一致"]]) {
+    const peer = item.relations?.find(r => r.kind === kind)?.peer
+    if (peer) notes.push(`对端 ${peer}，${proof}`)
+  }
   // XDI: links are the earlier SuperWORKS records; not all of them leave the coverage denominator.
   if (item.relations?.some(r => r.kind === "device_internal" && !r.id.startsWith("XDI:"))) {
     notes.push("同一装置内部连接，不计入覆盖率")
   }
+  if (found("unnamed_equipment")) notes.push("连接的元件没有编号，不审计")
   if (found("no_external_connection")) notes.push("未接外部线路")
   return notes
 }

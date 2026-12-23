@@ -151,6 +151,14 @@ test("recognition results are described plainly and never as errors", () => {
   assert.deepEqual(recognitionNotes({ relations: [relation("no_external_connection")] }), ["未接外部线路"])
 })
 
+test("pair proofs and unnamed equipment are described", () => {
+  const notes = (kind, peer) => recognitionNotes({ relations: [{ id: "R1", kind, class: "audit_only", peer }] })
+  assert.deepEqual(notes("paired_on_sheet", "1ID7"), ["对端 1ID7，本图已有通过的配对"])
+  assert.deepEqual(notes("confirmed_elsewhere", "1ID7"), ["对端 1ID7，已由其他图页印证"])
+  assert.deepEqual(notes("drawn_pair", "1ID7"), ["对端 1ID7，图上连线与已有配对一致"])
+  assert.deepEqual(notes("unnamed_equipment"), ["连接的元件没有编号，不审计"])
+})
+
 test("earlier coverage records gain no recognition wording", () => {
   assert.deepEqual(recognitionNotes({}), [])
   assert.deepEqual(recognitionNotes({ relations: [
