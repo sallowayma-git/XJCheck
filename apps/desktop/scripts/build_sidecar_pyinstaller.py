@@ -137,6 +137,9 @@ def _spec_source(
         "dwg_audit._lead_weights",
         "dwg_audit.candidate_decision",
         "dwg_audit.audit.lead_evidence",
+        "dwg_audit.audit.port_reader",
+        "dwg_audit.audit.port_features",
+        "dwg_audit._port_reader_weights",
         "dwg_audit.readers.oda_process",
         "dwg_audit.readers.oda_worker",
     ]

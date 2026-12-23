@@ -8,6 +8,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 
+from dwg_audit import __version__
 from dwg_audit.domain.models import BlockRecord
 from dwg_audit.domain.models import ExtractionWarning
 from dwg_audit.domain.models import LineEntity
@@ -75,6 +76,7 @@ def page_fact_fingerprint(project_root, config):
     digest = hashlib.sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode())
     # Frozen desktop distributions do not necessarily include the producer .py files.
     digest.update(b"native-pin-and-frame-refs-v1")
+    digest.update(__version__.encode())
     digest.update(version("ezdxf").encode())
     for path in sorted(p for p in Path(project_root).rglob("*") if p.suffix.casefold() in {".xml", ".prj"}):
         digest.update(str(path.relative_to(project_root)).encode())

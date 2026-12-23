@@ -10,7 +10,7 @@ const info = JSON.parse(execFileSync(sidecar, ['terminal-model-info'], {
   timeout: 60_000,
 }))
 
-for (const [kind, probe] of [['terminal', info], ['lead', info.lead]]) {
+for (const [kind, probe] of [['terminal', info], ['lead', info.lead], ['port_reader', info.port_reader]]) {
   const weights = readFileSync(new URL(`../../../src/dwg_audit/_${kind}_weights.py`, import.meta.url), 'utf8')
   const digest = /^SHA256\s*=\s*["']([a-f0-9]{64})["']/m.exec(weights)?.[1]
   if (!digest || digest !== probe?.sha256 || !Number.isFinite(probe.probe) || !probe.version) {

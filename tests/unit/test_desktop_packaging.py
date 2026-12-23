@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
 import re
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -41,15 +43,24 @@ def test_tauri_bundle_declares_sidecar_and_oda_resource_directories() -> None:
 
 
 def test_model_probe_checks_embedded_weights_and_inference(monkeypatch, capsys) -> None:
-    from dwg_audit import _lead_weights, _terminal_weights, terminal_lead_ranker
+    from dwg_audit import _lead_weights, _port_reader_weights, _terminal_weights, terminal_lead_ranker
+    from dwg_audit.audit.port_reader import bundled_network
     from dwg_audit.desktop.sidecar_entry import main
     from dwg_audit.terminal_label_ranker import bundled_model, score
 
     monkeypatch.setattr(sys, "argv", ["dwg-audit-sidecar", "terminal-model-info"])
     main()
+    first = capsys.readouterr().out
+    main()
+    assert capsys.readouterr().out == first
     model = bundled_model()
     lead = terminal_lead_ranker.bundled_model()
-    assert json.loads(capsys.readouterr().out) == {
+    info = json.loads(first)
+    reader = info.pop("port_reader")
+    assert reader == {"version": _port_reader_weights.VERSION, "sha256": _port_reader_weights.SHA256,
+                      "probe": reader["probe"]}
+    assert 0 <= reader["probe"] <= 1
+    assert info == {
         "version": model["version"],
         "sha256": _terminal_weights.SHA256,
         "probe": score(model, [0.5] * len(model["features"])),
@@ -59,6 +70,11 @@ def test_model_probe_checks_embedded_weights_and_inference(monkeypatch, capsys) 
             "probe": score(lead, [0.5] * len(lead["features"])),
         },
     }
+    with monkeypatch.context() as changed:
+        changed.setattr(_port_reader_weights, "DATA", base64.b85encode(zlib.compress(b"\0\0")).decode())
+        bundled_network.cache_clear()
+        with pytest.raises(ValueError, match="checksum"):
+            main()
     with monkeypatch.context() as changed:
         changed.setattr(_lead_weights, "MODEL", "{}")
         with pytest.raises(ValueError, match="checksum"):
@@ -78,6 +94,9 @@ def test_sidecar_packaging_hook_matches_runtime_candidates() -> None:
     assert "dwg-audit-sidecar" in script
     assert "src-tauri\\resources\\sidecar" in script
     assert "build_sidecar_pyinstaller.py" in script
+    for module in ("audit.port_reader", "audit.port_features", "_port_reader_weights"):
+        assert f'"dwg_audit.{module}"' in builder
+    assert '"numpy",' not in builder
     assert "ezdxf.addons.odafc" in builder
     assert '"dwg_audit.desktop.sidecar"' in builder
     assert '"dwg_audit.desktop.lifecycle"' in builder

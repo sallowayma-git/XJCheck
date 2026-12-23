@@ -3,7 +3,7 @@
 ``python -m tools.port_reader.train --data <dir> --folds <json> --fold 0 --seed 1 --epochs 8 --out <dir>``
 
 Writes ``m<fold>_<seed>.pt`` and ``pred<fold>_<seed>.pkl`` (name, owner and kind probabilities, rows in the order
-of the fold's project list).
+of the fold's project list). ``--fold all`` holds nothing out and writes only ``mall_<seed>.pt``, the weights to ship.
 """
 
 import argparse
@@ -16,9 +16,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from .dataset import (
-    NOT_CANDIDATE, NOT_VISIBLE, NONE, POSITION_COLUMNS, UNLABELLED, load_arrays, read_folds, stored_indexes,
-)
+from dwg_audit.audit.port_features import POSITION_COLUMNS
+
+from .dataset import NOT_CANDIDATE, NOT_VISIBLE, NONE, UNLABELLED, load_arrays, read_folds, stored_indexes
 from .model import PortReader, tensors
 
 IGNORE = -100
@@ -114,23 +114,24 @@ def predict(net, arrays, chunk=2048):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", required=True)
-    parser.add_argument("--folds", required=True)
-    parser.add_argument("--fold", type=int, required=True)
+    parser.add_argument("--folds", help="JSON list of project index lists; not needed with --fold all")
+    parser.add_argument("--fold", required=True, help="number of the held-out fold, or all")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     torch.set_num_threads(4)
     start = time.time()
-    held_out = read_folds(args.folds)[args.fold]
+    held_out = [] if args.fold == "all" else read_folds(args.folds)[int(args.fold)]
     net, loss = train(load_arrays(args.data, [i for i in stored_indexes(args.data) if i not in held_out]),
                       args.seed, args.epochs)
-    predictions = predict(net, load_arrays(args.data, held_out))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.save(net.state_dict(), out / f"m{args.fold}_{args.seed}.pt")
-    with open(out / f"pred{args.fold}_{args.seed}.pkl", "wb") as stream:
-        pickle.dump(predictions, stream)
+    if held_out:
+        predictions = predict(net, load_arrays(args.data, held_out))
+        with open(out / f"pred{args.fold}_{args.seed}.pkl", "wb") as stream:
+            pickle.dump(predictions, stream)
     print(f"fold {args.fold} seed {args.seed} params {sum(p.numel() for p in net.parameters())} "
           f"loss {loss:.4f} {time.time() - start:.0f}s")
 

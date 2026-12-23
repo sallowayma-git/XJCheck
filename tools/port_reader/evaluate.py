@@ -18,9 +18,12 @@ from pathlib import Path
 
 import numpy as np
 
+from dwg_audit.audit.port_features import (
+    CLOSER_PORT, DEVICE_PATTERN, FROM_CENTRE, FROM_PORT, NAME_PATTERNS, PATTERN_FEATURES, TEXTS,
+)
+
 from .dataset import (
-    CLOSER_PORT, DEVICE_PATTERN, FROM_CENTRE, FROM_PORT, NAME_PATTERNS, NONE, PATTERN_FEATURES,
-    TERMINALS, TEXTS, UNLABELLED, load_arrays, load_project_arrays, name_variants, read_folds, stored_indexes,
+    NONE, TERMINALS, UNLABELLED, load_arrays, load_project_arrays, name_variants, read_folds, stored_indexes,
 )
 
 CATEGORIES = ("端子", "装置端子", "内部元件", "接插件", "线圈")
